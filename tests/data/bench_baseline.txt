@@ -1,0 +1,6 @@
+== baseline (tests/reference/network_v1.hpp)
+game {9,16,16,9} forward(vector)                    435.5 ns/op      3.00 allocs/op      2.50 GFLOP/s
+medium {256,512,512,10} forward(vector)          123738.6 ns/op      3.00 allocs/op      6.44 GFLOP/s
+wide {1024,2048,1024} forward(vector)           1489212.0 ns/op      3.00 allocs/op      5.63 GFLOP/s
+population 4096x64 {9,16,16,9} forward(vector)  119246366.7 ns/op 786432.00 allocs/op
+train_batch {64,128,128,10} batch 32             942715.0 ns/op    204.00 allocs/op      5.27 GFLOP/s

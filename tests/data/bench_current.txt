@@ -1,0 +1,10 @@
+== current nn.hpp
+game {9,16,16,9} forward(vector)                    147.7 ns/op      2.00 allocs/op      7.36 GFLOP/s
+game {9,16,16,9} forward(span, workspace)            82.4 ns/op      0.00 allocs/op     13.20 GFLOP/s
+medium {256,512,512,10} forward(vector)           12269.5 ns/op      2.00 allocs/op     64.93 GFLOP/s
+medium {256,512,512,10} forward(span, workspace)      12057.6 ns/op      0.00 allocs/op     66.07 GFLOP/s
+wide {1024,2048,1024} forward(vector)            136030.0 ns/op      2.00 allocs/op     61.67 GFLOP/s
+wide {1024,2048,1024} forward(span, workspace)     133899.0 ns/op      0.00 allocs/op     62.65 GFLOP/s
+population 4096x64 {9,16,16,9} forward(vector)   34714466.7 ns/op 524288.00 allocs/op
+population 4096x64 forward(span, workspace)    21599266.7 ns/op      0.00 allocs/op
+train_batch {64,128,128,10} batch 32             149150.0 ns/op      2.00 allocs/op     33.28 GFLOP/s
