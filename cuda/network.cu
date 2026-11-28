@@ -29,35 +29,6 @@ extern "C" __global__ void nn_bias_activation_f32(const float *parameters, unsig
     }
 }
 
-extern "C" __global__ void nn_network_signed_sqrt_forward(const float *parameters, NnIndex parameter_count,
-                                                          NnNetworkLayer layer, const float *inputs, float *saved_z,
-                                                          float *outputs, NnIndex batch, NnIndex count, bool shared_inputs)
-{
-    const NnIndex per_network = batch * layer.out;
-    for (NnIndex i = nn_thread_index(); i < count * per_network; i += nn_thread_stride())
-    {
-        const NnIndex network = i / per_network;
-        const NnIndex col = i % layer.out;
-        const NnIndex row = i / layer.out % batch;
-        const NnIndex input_row = shared_inputs ? row : network * batch + row;
-        const float *x = inputs + input_row * layer.in;
-        const float *w = parameters + network * parameter_count + layer.params_offset + col * layer.stride;
-        float value = 0.0f;
-        for (NnIndex start = 0; start < layer.in; start += 256)
-        {
-            float partial = 0.0f;
-            for (NnIndex k = start; k < layer.in && k < start + 256; ++k)
-                partial = fmaf(w[k], x[k], partial);
-            value += partial;
-        }
-        if (layer.bias)
-            value += w[layer.in];
-        if (saved_z)
-            saved_z[i] = value;
-        outputs[i] = nn_activation_forward(layer.activation, value, nullptr, 0);
-    }
-}
-
 __device__ void nn_fused_network(const NnNetworkLayer *layers, unsigned layer_count,
                                 unsigned long long padded_count, const float *weights, const float *activation_parameters,
                                 const float *inputs, unsigned long long batch, float *outputs, float *shared)

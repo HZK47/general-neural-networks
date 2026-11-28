@@ -2029,16 +2029,22 @@ namespace nn::backend::cuda
         inline Gemm last_gemm() { return raw_detail::executed_gemm; }
     }
 
-    inline void gemm_batched(std::size_t batch, std::size_t m, std::size_t n, std::size_t k,
-                             MatrixView a, std::ptrdiff_t stride_a, MatrixView b, std::ptrdiff_t stride_b,
-                             float *c, std::size_t ldc, std::ptrdiff_t stride_c, float beta = 0.0f,
-                             const Stream &s = Stream::current())
+    namespace raw_detail
+    {
+        inline void gemm_dispatch(std::size_t batch, std::size_t m, std::size_t n, std::size_t k,
+                                  MatrixView a, std::ptrdiff_t stride_a, MatrixView b, std::ptrdiff_t stride_b,
+                                  float *c, std::size_t ldc, std::ptrdiff_t stride_c, float beta, const Stream &s, Gemm choice);
+    }
+
+    inline void raw_detail::gemm_dispatch(std::size_t batch, std::size_t m, std::size_t n, std::size_t k,
+                                          MatrixView a, std::ptrdiff_t stride_a, MatrixView b, std::ptrdiff_t stride_b,
+                                          float *c, std::size_t ldc, std::ptrdiff_t stride_c, float beta, const Stream &s, Gemm choice)
     {
         if (batch == 0 || m == 0 || n == 0)
             return;
 
         constexpr auto max_size = static_cast<std::size_t>(std::numeric_limits<int>::max());
-        if (gemm_backend() != Gemm::builtin && k != 0 && m <= max_size && n <= max_size && k <= max_size &&
+        if (choice != Gemm::builtin && k != 0 && m <= max_size && n <= max_size && k <= max_size &&
             ldc >= n && ldc <= max_size && batch <= max_size &&
             (batch == 1 || (stride_a >= 0 && stride_b >= 0 && stride_c > 0)))
         {
@@ -2088,6 +2094,14 @@ namespace nn::backend::cuda
         nn::cuda::launch(kernel.get(s.device()), {x, y, z}, {256}, 0, s, batch, m, n, k,
                          a, stride_a, b, stride_b, c, ldc, stride_c, beta);
         raw_detail::executed_gemm = Gemm::builtin;
+    }
+
+    inline void gemm_batched(std::size_t batch, std::size_t m, std::size_t n, std::size_t k,
+                             MatrixView a, std::ptrdiff_t stride_a, MatrixView b, std::ptrdiff_t stride_b,
+                             float *c, std::size_t ldc, std::ptrdiff_t stride_c, float beta = 0.0f,
+                             const Stream &s = Stream::current())
+    {
+        raw_detail::gemm_dispatch(batch, m, n, k, a, stride_a, b, stride_b, c, ldc, stride_c, beta, s, gemm_backend());
     }
 
     inline void gemm(std::size_t m, std::size_t n, std::size_t k, MatrixView a, MatrixView b, float *c,
@@ -3020,16 +3034,6 @@ namespace nn::cuda
             {
                 const auto elements = network_elements(network_elements(count_, batch), layer.out);
                 const Dim3 grid{grid_for(elements, 256, device_)};
-                // The slope of signed sqrt is unbounded at zero. In the automatic FP32 path,
-                // use the same accumulation order as the host GEMM before applying it.
-                if (batch > 1 && layer.activation == activation_id::signed_sqrt && !nn::backend::cuda::tf32() &&
-                    nn::backend::cuda::gemm_backend() == nn::backend::cuda::Gemm::automatic)
-                {
-                    static const KernelRef accurate{"network", "nn_network_signed_sqrt_forward"};
-                    launch(accurate.get(device_), grid, {256}, 0, stream, parameters(), static_cast<unsigned long long>(parameter_count()),
-                           layer, inputs, saved_z, outputs, batch, static_cast<unsigned long long>(count_), shared_inputs);
-                    return;
-                }
                 const float *w = parameters() + layer.params_offset;
                 NetworkLayer epilogue = layer;
                 if (count_ == 1 && batch == 1)
@@ -3038,14 +3042,18 @@ namespace nn::cuda
                                            layer.bias ? w + layer.in : nullptr, layer.stride, stream);
                     epilogue.bias = 0;
                 }
-                else if (count_ == 1)
-                    nn::backend::cuda::gemm(batch, layer.out, layer.in, {inputs, layer.in, 1}, {w, 1, layer.stride},
-                                           z, layer.out, 0.0f, stream);
                 else
-                    nn::backend::cuda::gemm_batched(count_, batch, layer.out, layer.in, {inputs, layer.in, 1},
-                                                   shared_inputs ? 0 : std::ptrdiff_t(batch * layer.in),
-                                                   {w, 1, layer.stride}, std::ptrdiff_t(parameter_count()), z, layer.out,
-                                                   std::ptrdiff_t(batch * layer.out), 0.0f, stream);
+                {
+                    auto choice = nn::backend::cuda::gemm_backend();
+                    // Different FP32 reduction orders can accumulate across layers and miss the
+                    // forward tolerance near zero. Keep fixed-order GEMM in automatic FP32 mode.
+                    if (choice == nn::backend::cuda::Gemm::automatic && !nn::backend::cuda::tf32())
+                        choice = nn::backend::cuda::Gemm::builtin;
+                    nn::backend::cuda::raw_detail::gemm_dispatch(count_, batch, layer.out, layer.in, {inputs, layer.in, 1},
+                                                                shared_inputs ? 0 : std::ptrdiff_t(batch * layer.in),
+                                                                {w, 1, layer.stride}, std::ptrdiff_t(parameter_count()), z, layer.out,
+                                                                std::ptrdiff_t(batch * layer.out), 0.0f, stream, choice);
+                }
                 static const KernelRef kernel{"network", "nn_bias_activation_f32"};
                 launch(kernel.get(device_), grid, {256}, 0, stream, parameters(),
                        static_cast<unsigned long long>(parameter_count()), epilogue, activation_parameters(), z, saved_z, outputs,

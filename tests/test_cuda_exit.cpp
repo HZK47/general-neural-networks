@@ -3,6 +3,7 @@
 namespace
 {
     nn::cuda::Buffer global_buffer;
+    nn::Tensor global_tensor;
 
     nn::cuda::Buffer &static_buffer()
     {
@@ -17,6 +18,7 @@ int main()
     global_buffer = nn::cuda::Buffer(1024);
     global_buffer.upload(cudatest::random(1024, 1));
     static_buffer().upload(cudatest::random(1024, 2));
+    global_tensor = nn::Tensor::ones({32, 32}, nn::cuda::device());
     std::thread worker([] {
         auto &s = nn::cuda::Stream::current();
         nn::cuda::Buffer buffer(1024, s);

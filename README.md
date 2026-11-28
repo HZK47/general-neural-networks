@@ -218,7 +218,7 @@ if (nn::cuda::available()) {
 - **Level 1** uses `cuda::Network` for inference and training and `cuda::NetworkBatch` for population inference. Host-span methods transfer inputs and results. The device-pointer methods enqueue work on the supplied stream. Small supported networks use a single fused forward launch.
 - **Level 2** uses `model.to(nn::cuda::device())`, `tensor.to(device)` and the regular layer and optimizer APIs. Operands must already be on the same device. Class labels and embedding indices may stay in host vectors.
 - **Level 3** uses `cuda::Module::from_ptx` and `cuda::launch` with `Tensor::device_ptr()`. `cuda::compile` compiles CUDA source when NVRTC is installed. Record custom gradients with `nn::autograd::record`.
-- **Level 4** exposes devices, streams, events, memory limits, raw kernels, CUDA Graphs, and compiled execution plans. Use `backend::cuda::set_gemm` to choose builtin or cuBLAS GEMM and `set_tf32(true)` to enable reduced precision where supported. The default uses FP32 and selects cuBLAS for eligible layouts when it is available. TF32 is available through cuBLAS.
+- **Level 4** exposes devices, streams, events, memory limits, raw kernels, CUDA Graphs, and compiled execution plans. Use `backend::cuda::set_gemm` to choose builtin or cuBLAS GEMM and `set_tf32(true)` to enable reduced precision where supported. Raw and tensor GEMM select cuBLAS for eligible layouts when it is available. Level-1 layered forward uses fixed-order builtin GEMM in automatic FP32 mode to keep forward values within the CPU tolerance near zero. Explicit cuBLAS and opt-in TF32 are available for eligible matrices.
 
 Use `cuda::available()` before selecting a device and `cuda::unavailable_reason()` for the diagnostic. Set `NN_CUDA_DISABLE=1` or call `cuda::set_enabled(false)` to disable CUDA. The runnable tour is `main_cuda.cpp`.
 
@@ -230,7 +230,7 @@ Use `cuda::available()` before selecting a device and `cuda::unavailable_reason(
 - Explicit stream, event and device synchronization, `memory::empty_cache` and raw `backend::cuda::dot` synchronize. `cuda::debug::set_sync_after_launch(true)` also synchronizes at each launch. Devices without stream-ordered allocation support use driver allocation and release calls.
 - Use events when ordered work crosses streams. Keep the owning storage alive until other streams finish using its raw pointer, and order the release after those uses.
 
-GPU reductions and scatter-adds use fixed accumulation orders. Dropout uses Philox and a key drawn from the supplied random engine. Results are reproducible for the same GPU, driver and settings. CPU and GPU floating-point results can differ by rounding.
+GPU reductions and scatter-adds use fixed accumulation orders. Dropout uses Philox and a key drawn from the supplied random engine. Results are reproducible for the same GPU, driver and settings. CPU and GPU floating-point results can differ by rounding. In a TransformerBlock stress comparison with an unnormalized output gradient and automatic cuBLAS, one near-cancelled parameter gradient differed by 2.08e-6 against a 1.91e-6 tolerance. The strict comparison with builtin GEMM passed.
 
 ### CUDA performance
 
@@ -260,6 +260,8 @@ Nsight Systems recorded 2.06 ms of CPU launch calls for the B6 forward path and 
 At batch one (B8), observed host-to-host forward took 3.233 ?s CPU and 76.540 ?s GPU for the wide network, and 0.107 ?s CPU and 36.565 ms GPU for the small network under load. The raw results, including graph replay and the profiler summary, are in `tests/data/bench_cuda.txt`.
 
 ### CUDA limitations
+
+For trainable activation parameters stored in device tensors, the caller supplies values that satisfy the activation's numeric domain. Parameter counts are checked on the host. Keep a Level-1 Network or NetworkBatch alive while replaying a captured forward graph, and order custom streams before reusing its storage.
 
 GPU execution uses FP32. FP16, BF16, int8, sparse kernels, multi-GPU collectives and peer copies are outside this backend. Device indices are supported and cross-device tensor operations require explicit placement. CUDA Graphs cover Level-1 forward and compiled plans. Level-1 GPU engines require supported dense layers and built-in activations, aggregations, optimizers and losses. Level-1 custom neuron/layer attributes, custom aggregations and activations, training constraints and callback losses are outside the CUDA path. GPU execution on Linux and macOS is outside the verification matrix.
 

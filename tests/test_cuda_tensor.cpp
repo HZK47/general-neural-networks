@@ -158,6 +158,11 @@ namespace
         CHECK(failures == 0);
         const auto x = values({2, 3, 5});
         CHECK(op::argmax(x) == op::argmax(x.to(gpu::device())));
+        const float negative_infinity = -std::numeric_limits<float>::infinity();
+        cudatest::compare_op("NLL with a non-target infinity", [](const auto &t) { return op::nll_loss(t[0], {0}); },
+                            {Tensor::from({1, 2}, {0.0f, negative_infinity}).requires_grad(true)});
+        cudatest::compare_op("pool with negative infinities", [](const auto &t) { return op::max_pool2d(t[0], 2, 1, 2); },
+                            {Tensor::full({2, 1, 2, 2}, negative_infinity).requires_grad(true)});
     }
 
     void views_and_transfers()
@@ -171,6 +176,7 @@ namespace
         CHECK(view.contiguous().to_vector() == view.to_vector());
         CHECK(Tensor::scalar(4).to(device).item() == 4);
         CHECK(Tensor::empty({0, 3}, device).to_vector().empty());
+        CHECK(op::group_norm(Tensor::empty({0, 4, 5}, device), 2).shape() == Shape({0, 4, 5}));
         auto y = Tensor::zeros({2, 3}, device);
         y.transpose(0, 1).copy_from(Tensor::arange(6));
         CHECK(y.to_vector() == std::vector<float>({0, 2, 4, 1, 3, 5}));

@@ -121,10 +121,15 @@ extern "C" __global__ void nn_class_loss_f32(const float *x, const NnIndex *targ
         const NnIndex target = targets[row], start = row * width;
         if (nll)
         {
-            losses[row] = -double(x[start + target]);
-            if (grad)
-                for (NnIndex i = 0; i < width; ++i)
-                    grad[start + i] = i == target ? -float(1.0 / denom) : 0.0f;
+            double loss = 0.0;
+            for (NnIndex i = 0; i < width; ++i)
+            {
+                const double one_hot = i == target ? 1.0 : 0.0;
+                loss -= one_hot * x[start + i];
+                if (grad)
+                    grad[start + i] = float(-one_hot / denom);
+            }
+            losses[row] = loss;
             continue;
         }
         if (target == ignored)

@@ -7706,7 +7706,8 @@ namespace nn
                 return bias.defined() ? add(y, bias) : y;
             }
             const Tensor xc = x.contiguous(), wc = weight.contiguous();
-            const std::size_t rows = x.numel() / in;
+            const std::size_t rows = in ? x.numel() / in :
+                std::accumulate(x.shape().begin(), x.shape().end() - 1, std::size_t{1}, std::multiplies<std::size_t>());
             Shape shape = x.shape();
             shape.back() = out_features;
             Tensor y = Tensor::empty(shape);
@@ -7961,7 +7962,7 @@ namespace nn
             if (!detail::common_device("layer_norm", {&x, &gamma, &beta}).is_cpu())
                 return detail_norm::device_norm(x, gamma, beta, eps, false);
             const Tensor xc = x.contiguous();
-            const std::size_t n = x.size(-1), rows = x.numel() / n;
+            const std::size_t n = x.size(-1), rows = n ? x.numel() / n : 0;
             Tensor xhat = Tensor::empty(x.shape()), out = Tensor::empty(x.shape());
             std::vector<float> inv_std(rows);
             const Tensor gc = gamma.defined() ? gamma.contiguous() : Tensor(), bc = beta.defined() ? beta.contiguous() : Tensor();
@@ -8021,7 +8022,7 @@ namespace nn
             if (!detail::common_device("rms_norm", {&x, &gamma}).is_cpu())
                 return detail_norm::device_norm(x, gamma, {}, eps, true);
             const Tensor xc = x.contiguous();
-            const std::size_t n = x.size(-1), rows = x.numel() / n;
+            const std::size_t n = x.size(-1), rows = n ? x.numel() / n : 0;
             Tensor out = Tensor::empty(x.shape());
             std::vector<float> inv_rms(rows);
             const Tensor gc = gamma.defined() ? gamma.contiguous() : Tensor();
@@ -8074,7 +8075,8 @@ namespace nn
             const std::size_t n = x.size(0), c = x.size(1);
             if (groups == 0 || c % groups)
                 throw std::invalid_argument("group_norm: channels must divide into groups");
-            const std::size_t per_group = x.numel() / (n * groups);
+            const auto spatial = std::accumulate(x.shape().begin() + 2, x.shape().end(), std::size_t{1}, std::multiplies<std::size_t>());
+            const std::size_t per_group = (c / groups) * spatial;
             Tensor y = layer_norm(x.contiguous().reshape({n, groups, per_group}), {}, {}, eps).reshape(x.shape());
             Shape affine(x.dim(), 1);
             affine[1] = c;
@@ -8104,7 +8106,10 @@ namespace nn
             Tensor y;
             if (training)
             {
-                const Tensor flat = x.permute(order).contiguous().reshape({x.numel() / c, c});
+                std::size_t rows = x.size(0);
+                for (std::size_t axis = 2; axis < x.dim(); ++axis)
+                    rows *= x.shape()[axis];
+                const Tensor flat = x.permute(order).contiguous().reshape({rows, c});
                 const Tensor mu = mean(flat, 0, true);
                 const Tensor centered = sub(flat, mu);
                 const Tensor variance = mean(square(centered), 0, true);
@@ -8168,7 +8173,10 @@ namespace nn
         inline Tensor spectral_norm(const Tensor &w, Tensor u, std::size_t iterations = 1)
         {
             const Device d = detail::common_device("spectral_norm", {&w, &u});
-            const std::size_t rows = w.size(0), cols = w.numel() / rows;
+            const std::size_t rows = w.size(0);
+            if (!rows)
+                return w;
+            const std::size_t cols = w.numel() / rows;
             const Tensor wc = w.contiguous().detach();
             if (!d.is_cpu())
             {
@@ -8367,7 +8375,7 @@ namespace nn
                     {
                         float best = -std::numeric_limits<float>::infinity();
                         double total = 0.0;
-                        std::size_t best_at = 0, count = 0;
+                        std::size_t best_at = std::numeric_limits<std::size_t>::max(), count = 0;
                         for (std::size_t i = 0; i < kernel; ++i)
                             for (std::size_t j = 0; j < kernel; ++j)
                             {
@@ -8378,7 +8386,7 @@ namespace nn
                                 const std::size_t at = (plane * h + std::size_t(iy)) * w + std::size_t(ix);
                                 const float v = xc.data()[at];
                                 total += v, ++count;
-                                if (v > best)
+                                if (v > best || (best_at == std::numeric_limits<std::size_t>::max() && v == best))
                                     best = v, best_at = at;
                             }
                         const std::size_t o_at = (plane * oh + y) * ow + xo;
@@ -8397,7 +8405,8 @@ namespace nn
                             const std::size_t o_at = (plane * oh + y) * ow + xo;
                             if (!average)
                             {
-                                gx.data()[arg[o_at]] += g.data()[o_at];
+                                if (arg[o_at] != std::numeric_limits<std::size_t>::max())
+                                    gx.data()[arg[o_at]] += g.data()[o_at];
                                 continue;
                             }
                             std::size_t count = 0;
@@ -9029,7 +9038,13 @@ namespace nn
         class Flatten : public Module
         {
         public:
-            Tensor forward(const Tensor &x) override { return x.reshape({x.size(0), x.numel() / x.size(0)}); }
+            Tensor forward(const Tensor &x) override
+            {
+                const auto batch = x.size(0);
+                const auto width = batch ? x.numel() / batch : std::accumulate(x.shape().begin() + 1, x.shape().end(),
+                                                                              std::size_t{1}, std::multiplies<std::size_t>());
+                return x.reshape({batch, width});
+            }
         };
 
         // Token embedding table [vocabulary, dim]. Call lookup() with token IDs.
@@ -9641,27 +9656,34 @@ namespace nn
                 if (m_clip > 0.0)
                 {
                     double squared = 0.0;
-                    std::vector<Tensor> grads;
+                    std::vector<Tensor> device_grads;
                     Device device = Device::cpu();
+                    bool have_device = false;
                     for (const auto &group : m_groups)
                         for (const auto &p : group.parameters)
-                            if (p.grad().defined())
-                            {
-                                if (!grads.empty() && p.device() != device)
-                                    throw std::invalid_argument("Optimizer clipping requires one device");
-                                device = p.device();
-                                grads.push_back(p.grad());
-                            }
-                    if (!device.is_cpu())
-                        backend::kernels(device).clip_total_norm(grads, m_clip);
+                        {
+                            const Tensor g = p.grad();
+                            if (!g.defined())
+                                continue;
+                            if (have_device && p.device() != device)
+                                throw std::invalid_argument("Optimizer clipping requires one device");
+                            device = p.device();
+                            have_device = true;
+                            if (device.is_cpu())
+                                squared += backend::cpu::dot(g.data(), g.data(), p.numel());
+                            else
+                                device_grads.push_back(g);
+                        }
+                    if (!device_grads.empty())
+                        backend::kernels(device).clip_total_norm(device_grads, m_clip);
                     else
                     {
-                        for (const auto &g : grads)
-                            squared += backend::cpu::dot(g.data(), g.data(), g.numel());
                         const double norm = std::sqrt(squared);
                         if (norm > m_clip)
-                            for (const auto &g : grads)
-                                scale(g, float(m_clip / norm));
+                            for (const auto &group : m_groups)
+                                for (const auto &p : group.parameters)
+                                    if (p.grad().defined())
+                                        scale(p.grad(), float(m_clip / norm));
                     }
                 }
                 const double factor = m_schedule ? m_schedule(m_step) : 1.0;
