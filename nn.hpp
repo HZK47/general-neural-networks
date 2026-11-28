@@ -4209,14 +4209,22 @@ namespace nn
     {
         // A stateful optimizer usable as TrainingOptions::optimizer. Copies of the returned
         // function share one state, so use one per network.
-        inline Optimizer make(Settings settings)
+        struct Stateful
         {
-            auto state = std::make_shared<State>();
-            return [settings, state](std::vector<float> &w, const std::vector<double> &g, double lr) {
+            Settings settings;
+            std::shared_ptr<State> state;
+
+            void operator()(std::vector<float> &w, const std::vector<double> &g, double lr) const
+            {
                 if (w.size() != g.size() || !std::isfinite(lr) || lr <= 0.0)
                     throw std::invalid_argument("Optimizer requires matching parameters and gradients and a positive finite learning rate");
                 update(settings, *state, w.data(), g.data(), w.size(), lr);
-            };
+            }
+        };
+
+        inline Optimizer make(Settings settings)
+        {
+            return Stateful{settings, std::make_shared<State>()};
         }
 
         inline Optimizer sgd(double momentum = 0.0, bool nesterov = false, double weight_decay = 0.0)
@@ -4560,6 +4568,7 @@ namespace nn
         std::vector<std::vector<float>> forward_batch(const std::vector<std::vector<float>> &inputs) const;
 
         // ---- Parameters (flat view; see the class comment for the order) -----------------
+        const std::shared_ptr<const detail::Plan> &compiled_plan() const { return m_plan; }
         std::size_t parameter_count() const { return m_params.size(); }
         Span<float> parameters() { return {m_params.data(), m_params.size()}; }
         Span<const float> parameters() const { return {m_params.data(), m_params.size()}; }
@@ -10226,6 +10235,9 @@ namespace nn
         template <typename Genome>
         using Fitness = std::function<double(const Genome &)>;
 
+        template <typename Genome>
+        using BatchFitness = std::function<void(const std::vector<Genome> &, std::vector<double> &)>;
+
         template <typename Genome = NeuralNetwork>
         class Population
         {
@@ -10255,6 +10267,16 @@ namespace nn
                     body(0, m_individuals.size());
                 else
                     runtime::parallel_for(m_individuals.size(), 1, body);
+                m_best = std::size_t(std::max_element(m_fitness.begin(), m_fitness.end()) - m_fitness.begin());
+            }
+
+            void evaluate_all(const BatchFitness<Genome> &fitness)
+            {
+                std::vector<double> values(m_individuals.size(), -std::numeric_limits<double>::infinity());
+                fitness(m_individuals, values);
+                if (values.size() != m_individuals.size())
+                    throw std::invalid_argument("Population::evaluate_all: expected one fitness per individual");
+                m_fitness = std::move(values);
                 m_best = std::size_t(std::max_element(m_fitness.begin(), m_fitness.end()) - m_fitness.begin());
             }
 
@@ -10308,6 +10330,20 @@ namespace nn
                 for (std::size_t g = 0; g < generations; ++g)
                 {
                     evaluate(fitness);
+                    if (on_generation)
+                        on_generation(m_generation, m_fitness[m_best]);
+                    if (g + 1 < generations)
+                        next_generation();
+                }
+                return best();
+            }
+
+            const Genome &evolve_all(const BatchFitness<Genome> &fitness, std::size_t generations,
+                                     const std::function<void(std::size_t, double)> &on_generation = {})
+            {
+                for (std::size_t g = 0; g < generations; ++g)
+                {
+                    evaluate_all(fitness);
                     if (on_generation)
                         on_generation(m_generation, m_fitness[m_best]);
                     if (g + 1 < generations)

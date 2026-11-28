@@ -343,6 +343,24 @@ namespace
         CHECK(std::isfinite(arch.best_fitness()));
     }
 
+    void test_batched_fitness()
+    {
+        nn::evolution::Options options;
+        options.population = 12;
+        options.threads = 1;
+        nn::NeuralNetwork prototype({2u, 3u, 1u}, nn::activation_id::relu);
+        nn::evolution::Population<> serial(prototype, options), batch(prototype, options);
+        const auto fitness = [](const nn::NeuralNetwork &net) { return double(net.parameters()[0]); };
+        serial.evolve(fitness, 3);
+        batch.evolve_all([&](const std::vector<nn::NeuralNetwork> &nets, std::vector<double> &out) {
+            std::transform(nets.begin(), nets.end(), out.begin(), fitness);
+        }, 3);
+        CHECK(serial.fitness() == batch.fitness());
+        const auto a = serial.best().parameters(), b = batch.best().parameters();
+        CHECK(std::equal(a.begin(), a.end(), b.begin(), b.end()));
+        CHECK_THROWS(std::invalid_argument, batch.evaluate_all([](const auto &, auto &out) { out.clear(); }));
+    }
+
     void test_quantization()
     {
         nn::InitializationOptions init;
@@ -379,6 +397,7 @@ int main()
         {"shared and tied parameters", test_shared_parameters},
         {"graphs: tensor path vs compiled plan, recurrent state", test_graph_and_plan},
         {"evolution: networks, vectors, architecture mutations", test_evolution},
+        {"evolution: batched fitness", test_batched_fitness},
         {"int8 quantized inference", test_quantization},
     });
 }
