@@ -1,75 +1,100 @@
 # Measured 2026-11-28 on Windows 11 with NVIDIA driver 617.42 (WDDM).
-# GPU utilization was already at 100% with the workspace CUDA programs idle.
-# GPU figures are medians of five repeat timings on the active desktop.
+# The RTX 4070 SUPER reported 100% utilization before the run.
+# These timing medians describe the active Windows desktop.
 
 CUDA GPU NVIDIA GeForce RTX 4070 SUPER (compute 8.9, 56 SMs)
 
 -- GPU GEMM (C = A B, square n)
-GPU GEMM n=256 builtin FP32                     2416879.0 ns/op      0.00 allocs/op     13.88 GFLOP/s
-GPU GEMM n=256 cuBLAS FP32                      2406536.6 ns/op      0.00 allocs/op     13.94 GFLOP/s
-  builtin/cuBLAS FP32 throughput 99.6%
-GPU GEMM n=256 cuBLAS TF32                      2400085.4 ns/op      0.00 allocs/op     13.98 GFLOP/s
-GPU GEMM n=1024 builtin FP32                   15871181.2 ns/op      0.00 allocs/op    135.31 GFLOP/s
-GPU GEMM n=1024 cuBLAS FP32                     9788586.4 ns/op      0.00 allocs/op    219.39 GFLOP/s
-  builtin/cuBLAS FP32 throughput 61.7%
-GPU GEMM n=1024 cuBLAS TF32                     6029346.2 ns/op      0.00 allocs/op    356.17 GFLOP/s
-GPU GEMM n=4096 builtin FP32                  574679321.3 ns/op      0.00 allocs/op    239.16 GFLOP/s
-GPU GEMM n=4096 cuBLAS FP32                   483223815.9 ns/op      0.00 allocs/op    284.42 GFLOP/s
-  builtin/cuBLAS FP32 throughput 84.1%
-GPU GEMM n=4096 cuBLAS TF32                   362313476.6 ns/op      0.00 allocs/op    379.34 GFLOP/s
+GPU GEMM n=256 builtin FP32                       10342.4 ns/op      0.00 allocs/op   3244.36 GFLOP/s
+GPU GEMM n=256 cuBLAS FP32                        41915.7 ns/op      0.00 allocs/op    800.52 GFLOP/s
+  builtin/cuBLAS FP32 throughput 405.3%
+GPU GEMM n=256 cuBLAS TF32                        41335.5 ns/op      0.00 allocs/op    811.76 GFLOP/s
+GPU GEMM n=1024 builtin FP32                     380450.1 ns/op      0.00 allocs/op   5644.59 GFLOP/s
+GPU GEMM n=1024 cuBLAS FP32                      271633.1 ns/op      0.00 allocs/op   7905.83 GFLOP/s
+  builtin/cuBLAS FP32 throughput 71.4%
+GPU GEMM n=1024 cuBLAS TF32                      141482.7 ns/op      0.00 allocs/op  15178.42 GFLOP/s
+GPU GEMM n=4096 builtin FP32                   19682560.0 ns/op      0.00 allocs/op   6982.78 GFLOP/s
+GPU GEMM n=4096 cuBLAS FP32                    12103167.5 ns/op      0.00 allocs/op  11355.62 GFLOP/s
+  builtin/cuBLAS FP32 throughput 61.5%
+GPU GEMM n=4096 cuBLAS TF32                     9471743.6 ns/op      0.00 allocs/op  14510.42 GFLOP/s
 
 -- GPU elementwise
-GPU sigmoid n=16M                                     2.0 ns/op      0.00 allocs/op
-GPU tanh n=16M                                        1.9 ns/op      0.00 allocs/op
-GPU gelu n=16M                                        2.0 ns/op      0.00 allocs/op
-GPU swish n=16M                                       2.0 ns/op      0.00 allocs/op
-GPU copy n=16M                                 31169024.1 ns/op      0.00 allocs/op      4.31 GB/s
-B2 wide batch 4096 device-resident              0.978660 ms CPU   11.178701 ms GPU     0.09x
-B8 {64,256,256,10} batch=1                      0.003233 ms CPU    0.076540 ms GPU     0.04x
-Host forward {64,256,256,10} batch=32           0.160373 ms CPU   36.925700 ms GPU     0.00x
-Host forward {64,256,256,10} batch=128          0.261940 ms CPU   36.646060 ms GPU     0.01x
-Host forward {64,256,256,10} batch=512          0.572320 ms CPU   36.648360 ms GPU     0.02x
-Host forward {64,256,256,10} batch=1024         0.550940 ms CPU   36.220200 ms GPU     0.02x
-Host forward {64,256,256,10} batch=4096         0.961040 ms CPU   36.722960 ms GPU     0.03x
+GPU sigmoid n=16M                                     0.1 ns/op      0.00 allocs/op
+GPU tanh n=16M                                        0.1 ns/op      0.00 allocs/op
+GPU gelu n=16M                                        0.1 ns/op      0.00 allocs/op
+GPU swish n=16M                                       0.1 ns/op      0.00 allocs/op
+GPU copy n=16M                                   828160.0 ns/op      0.00 allocs/op    162.07 GB/s
+B2 wide batch 4096 device-resident              0.587300 ms CPU    0.330240 ms GPU     1.78x
+B8 {64,256,256,10} batch=1                      0.003063 ms CPU    0.568380 ms GPU     0.01x
+Host forward {64,256,256,10} batch=32           0.065590 ms CPU    0.602380 ms GPU     0.11x
+Host forward {64,256,256,10} batch=128          0.192460 ms CPU    0.613400 ms GPU     0.31x
+Host forward {64,256,256,10} batch=512          0.283520 ms CPU    0.615780 ms GPU     0.46x
+Host forward {64,256,256,10} batch=1024         0.419400 ms CPU    0.626880 ms GPU     0.67x
+Host forward {64,256,256,10} batch=4096         0.574480 ms CPU    0.683160 ms GPU     0.84x
 Host forward {64,256,256,10} crossover batch not observed through 4096
-Graph {64,256,256,10} batch=1 18.309086 ms eager 0.012698 ms replay
-Graph {64,256,256,10} batch=256 0.071759 ms eager 0.019319 ms replay
-B3 small batch 65536 device-resident            0.589760 ms CPU    7.594803 ms GPU     0.08x
-B8 {9,16,16,9} batch=1                          0.000107 ms CPU   36.565440 ms GPU     0.00x
-Host forward {9,16,16,9} batch=32               0.004110 ms CPU    0.117300 ms GPU     0.04x
-Host forward {9,16,16,9} batch=128              0.014140 ms CPU    0.063400 ms GPU     0.22x
-Host forward {9,16,16,9} batch=512              0.030940 ms CPU    0.066420 ms GPU     0.47x
-Host forward {9,16,16,9} batch=1024             0.049360 ms CPU    0.093340 ms GPU     0.53x
-Host forward {9,16,16,9} batch=4096             0.054440 ms CPU    0.158880 ms GPU     0.34x
+Graph {64,256,256,10} batch=1 0.302182 ms eager 0.024815 ms replay
+Graph {64,256,256,10} batch=256 0.143190 ms eager 0.107008 ms replay
+B3 small batch 65536 device-resident            0.260360 ms CPU    0.214426 ms GPU     1.21x
+B8 {9,16,16,9} batch=1                          0.000137 ms CPU    0.539000 ms GPU     0.00x
+Host forward {9,16,16,9} batch=32               0.002003 ms CPU    0.539920 ms GPU     0.00x
+Host forward {9,16,16,9} batch=128              0.010220 ms CPU    0.553600 ms GPU     0.02x
+Host forward {9,16,16,9} batch=512              0.026240 ms CPU    0.560780 ms GPU     0.05x
+Host forward {9,16,16,9} batch=1024             0.133060 ms CPU    0.563820 ms GPU     0.24x
+Host forward {9,16,16,9} batch=4096             0.049780 ms CPU    0.545740 ms GPU     0.09x
 Host forward {9,16,16,9} crossover batch not observed through 4096
-Graph {9,16,16,9} batch=1 0.009687 ms eager 0.008772 ms replay
-Graph {9,16,16,9} batch=256 2.440431 ms eager 2.469171 ms replay
-B4 population 4096 x 64 resident forward        2.973200 ms CPU   44.566733 ms GPU     0.07x
-B4 population 4096 x 64 with transfer/score     2.973200 ms CPU   73.855500 ms GPU     0.04x
-B5 train_batch {64,128,128,10} batch=32         0.216567 ms CPU  147.139167 ms GPU     0.00x
-B5 train_batch {64,128,128,10} batch=128        0.750233 ms CPU  109.166833 ms GPU     0.01x
-B5 train_batch {64,128,128,10} batch=512        1.157533 ms CPU  112.208867 ms GPU     0.01x
-B5 train_batch {64,128,128,10} batch=1024       2.044433 ms CPU   98.412300 ms GPU     0.02x
-B5 train_batch {64,128,128,10} batch=4096       8.728400 ms CPU  109.345333 ms GPU     0.08x
-B5 training crossover batch not observed through 4096
+Graph {9,16,16,9} batch=1 0.039083 ms eager 0.038912 ms replay
+Graph {9,16,16,9} batch=256 0.039492 ms eager 0.039356 ms replay
+B4 population 4096 x 64 resident forward        1.524800 ms CPU    1.127424 ms GPU     1.35x
+B4 population 4096 x 64 with transfer/score     1.524800 ms CPU    3.385633 ms GPU     0.45x
+B5 train_batch {64,128,128,10} batch=32         0.183233 ms CPU    1.861967 ms GPU     0.10x
+B5 train_batch {64,128,128,10} batch=128        0.376900 ms CPU    1.741000 ms GPU     0.22x
+B5 train_batch {64,128,128,10} batch=512        0.973333 ms CPU    1.450367 ms GPU     0.67x
+B5 train_batch {64,128,128,10} batch=1024       1.488800 ms CPU    1.036867 ms GPU     1.44x
+B5 train_batch {64,128,128,10} batch=4096       5.095233 ms CPU    2.570333 ms GPU     1.98x
+B5 training crossover batch 1024
 
 -- Model workloads, device-resident inputs
-B6 Transformer LM CPU 128-token forward        14721640.0 ns/op   1943.00 allocs/op
-B6 Transformer LM CUDA 128-token forward      656204394.5 ns/op      0.00 allocs/op
-  CUDA forward speed-up 0.02x
-B6 Transformer LM CPU training step            57170466.7 ns/op   4369.00 allocs/op
-B6 Transformer LM CUDA training step         2328695800.8 ns/op      0.00 allocs/op
-  CUDA training speed-up 0.02x
-CUDA Transformer LM KV-cache generation (64 tokens) 25009953125.0 ns/op      0.00 allocs/op
-CUDA MLP training batch=32                    144133799.2 ns/op      0.00 allocs/op
-CUDA CNN training batch=32                    938257080.1 ns/op      0.00 allocs/op
-CUDA MLP training batch=512                   109417816.2 ns/op      0.00 allocs/op
-CUDA CNN training batch=512                  13607734375.0 ns/op      0.00 allocs/op
+B6 Transformer LM CPU 128-token forward        11802680.0 ns/op   1943.00 allocs/op
+B6 Transformer LM CUDA 128-token forward        8071577.5 ns/op      0.00 allocs/op
+  CUDA forward speed-up 1.46x
+B6 Transformer LM CPU training step            47320066.7 ns/op   4369.00 allocs/op
+B6 Transformer LM CUDA training step           38769663.5 ns/op      0.00 allocs/op
+  CUDA training speed-up 1.22x
+CUDA Transformer LM KV-cache generation (64 tokens)  447681549.1 ns/op      0.00 allocs/op
+CUDA MLP training batch=32                      2286250.6 ns/op      0.00 allocs/op
+CUDA CNN training batch=32                     19592533.1 ns/op      0.00 allocs/op
+CUDA MLP training batch=512                     1700522.7 ns/op      0.00 allocs/op
+CUDA CNN training batch=512                   283240112.3 ns/op      0.00 allocs/op
 
--- Nsight Systems B6 trace with the same GPU load
+-- Nsight Systems B6 trace from an earlier, more heavily contended run
 The trace captured one forward pass and one training step after warmup.
 Workload           GPU kernels   CPU launch API time     GPU kernel time      Host wait
 Forward                    247                2.06 ms              1.71 ms       597.17 ms
 Training                   840                7.13 ms            145.63 ms      2330.36 ms
 The launch calls finished before the first kernel started in each workload.
 The trace showed long gaps in this process's GPU execution while the desktop GPU was busy.
+
+-- B7 CPU-only comparison (3% slowdown threshold)
+Rows over the threshold against the committed baseline:
+scalar threads=32 n=64 26458.000 -> 29160.300 ns/op (+10.21%)
+avx2 threads=1 n=64 6824.300 -> 7506.100 ns/op (+9.99%)
+medium net scalar 34468.100 -> 35695.500 ns/op (+3.56%)
+forward_batch 4096 x {64,256,256,10} threads=1 5041040.000 -> 5319840.000 ns/op (+5.53%)
+population 4096 x 64 evals threads=1 29064266.700 -> 32795333.300 ns/op (+12.84%)
+next_generation (4096, mutation + crossover) 12602600.000 -> 13856160.000 ns/op (+9.95%)
+int8    {1024,2048,1024} 67956.000 -> 71214.000 ns/op (+4.79%)
+forward 1 x 128 tokens 11019090.000 -> 11841110.000 ns/op (+7.46%)
+train step 1 x 128 tokens 38747440.000 -> 45717160.000 ns/op (+17.99%)
+generate 64 tokens with KV cache 37801600.000 -> 44986933.300 ns/op (+19.01%)
+
+Rows over the threshold against a fresh run of the baseline binary:
+avx512 threads=1 n=64 5147.600 -> 5326.900 ns/op (+3.48%)
+avx512 threads=32 n=1024 1624000.000 -> 1674725.000 ns/op (+3.12%)
+game net avx512 100.100 -> 112.700 ns/op (+12.59%)
+medium net scalar 34580.000 -> 35695.500 ns/op (+3.23%)
+medium net avx2 13527.500 -> 14563.400 ns/op (+7.66%)
+population 4096 x 64 evals threads=1 28525800.000 -> 32795333.300 ns/op (+14.97%)
+next_generation (4096, mutation + crossover) 13028200.000 -> 13856160.000 ns/op (+6.36%)
+forward 1 x 128 tokens 10534680.000 -> 11841110.000 ns/op (+12.40%)
+train step 1 x 128 tokens 39610880.000 -> 45717160.000 ns/op (+15.42%)
+generate 64 tokens recomputing the prefix 310231400.000 -> 330002700.000 ns/op (+6.37%)

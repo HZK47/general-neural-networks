@@ -238,26 +238,26 @@ The measurements below are medians from `tests/bench_cuda.cpp`. The RTX 4070 SUP
 
 | Workload | CPU | GPU | Result |
 |---|---:|---:|---|
-| B1 FP32 GEMM, 1024 / 4096 | ? | 135 / 239 GFLOP/s builtin | 61.7% / 84.1% of cuBLAS, target met |
-| B2 Level-1 forward, batch 4096, resident | 0.979 ms | 11.179 ms | Below the 4? target |
-| B3 Fused Level-1 forward, batch 65536, resident | 0.590 ms | 7.595 ms | Below the 5? target |
-| B4 4096 networks ? 64 forwards, resident | ? | 44.567 ms | Above the 0.3 ms target |
-| B4 4096 networks ? 64 forwards, including upload and scoring | 2.973 ms | 73.856 ms | Below the 2? target |
-| B5 Level-1 training, batch 1024 | 2.044 ms | 98.412 ms | No crossover through batch 4096 |
-| B6 Transformer LM 128-token forward | 14.722 ms | 656.204 ms | Below the 3? target |
-| B6 Transformer LM training step | 57.170 ms | 2328.696 ms | Below the 3? target |
+| B1 FP32 GEMM, 1024 / 4096 | — | 5.64 / 6.98 TFLOP/s builtin | 71.4% / 61.5% of cuBLAS, target met |
+| B2 Level-1 forward, batch 4096, resident | 0.587 ms | 0.330 ms | 1.78×, target 4× |
+| B3 Fused Level-1 forward, batch 65536, resident | 0.260 ms | 0.214 ms | 1.21×, target 5× |
+| B4 4096 networks × 64 forwards, resident | — | 1.127 ms | Target 0.3 ms |
+| B4 4096 networks × 64 forwards, including upload and scoring | 1.525 ms | 3.386 ms | 0.45×, target 2× |
+| B5 Level-1 training, batch 1024 | 1.489 ms | 1.037 ms | Crossover at 1024, target met |
+| B6 Transformer LM 128-token forward | 11.803 ms | 8.072 ms | 1.46×, target 3× |
+| B6 Transformer LM training step | 47.320 ms | 38.770 ms | 1.22×, target 3× |
 
-The CPU regression check (B7) exceeded its 3% budget under the test conditions. Identical baseline binaries already differed by more than 3% on eight rows before the changes. The comparison against a baseline rerun also exceeded 3% on unchanged raw CPU GEMM rows. Workspace forward, compiled-plan execution and CPU inference retained zero allocations per operation in the measured hot paths.
+The CPU regression check (B7) exceeded its 3% budget on 10 of 37 rows against the committed baseline. Transformer LM training took 45.717 ms against 38.747 ms in that baseline. Two runs of the identical baseline binary differed by more than 3% on eight rows before implementation, and a final paired run also exceeded 3% on unchanged CPU GEMM rows. Workspace forward, compiled-plan execution and CPU inference retained zero allocations per operation in the measured hot paths.
 
-Nsight Systems recorded 2.06 ms of CPU launch calls for the B6 forward path and 7.13 ms for training. The synchronization waits were 597 ms and 2330 ms. The trace showed long gaps in GPU execution while the desktop GPU was saturated.
+In an earlier run under heavier GPU load, Nsight Systems recorded 2.06 ms of CPU launch calls for the B6 forward path and 7.13 ms for training. The synchronization waits were 597 ms and 2330 ms. The trace showed long gaps in GPU execution while the desktop GPU was saturated.
 
 | Level-1 workload with host spans | Measured GPU crossover |
 |---|---|
 | Forward, `{64,256,256,10}` | None through batch 4096 |
 | Forward, `{9,16,16,9}` | None through batch 4096 |
-| Training, `{64,128,128,10}` | None through batch 4096 |
+| Training, `{64,128,128,10}` | Batch 1024 |
 
-At batch one (B8), observed host-to-host forward took 3.233 ?s CPU and 76.540 ?s GPU for the wide network, and 0.107 ?s CPU and 36.565 ms GPU for the small network under load. The raw results, including graph replay and the profiler summary, are in `tests/data/bench_cuda.txt`.
+At batch one (B8), observed host-to-host forward took 3.063 µs CPU and 568.380 µs GPU for the wide network, and 0.137 µs CPU and 539.000 µs GPU for the small network under load. The raw results, including graph replay and the profiler summary, are in `tests/data/bench_cuda.txt`.
 
 ### CUDA limitations
 
