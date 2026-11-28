@@ -284,7 +284,7 @@ int main()
         return 1;
     if (!cudatest::gpu_ready())
         return cudatest::skip_or_fail("test_cuda_tensor");
-    return test::run({
+    const int result = test::run({
         {"views, empty tensors, scalar, transfers and placement", views_and_transfers},
         {"strided and broadcast autograd", autograd_and_strides},
         {"every tensor operation runs on the GPU", test_every_op_runs_on_the_gpu},
@@ -292,4 +292,7 @@ int main()
         {"on-device optimizer updates and norm clipping", optimizer_steps},
         {"causal grouped-query attention has no transfers", attention_transfers},
     });
+    // Drain queued work after the synchronization-budget assertions.
+    if (result == 0) gpu::synchronize();
+    return result;
 }

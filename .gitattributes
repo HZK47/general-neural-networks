@@ -1,3 +1,4 @@
+/.gitattributes text eol=lf
 /nn_cuda.hpp text eol=lf
 /nn_cuda_kernels.hpp text eol=lf
 /main_cuda.cpp text eol=lf

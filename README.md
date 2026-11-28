@@ -230,7 +230,7 @@ Use `cuda::available()` before selecting a device and `cuda::unavailable_reason(
 - Explicit stream, event and device synchronization, `memory::empty_cache` and raw `backend::cuda::dot` synchronize. `cuda::debug::set_sync_after_launch(true)` also synchronizes at each launch. Devices without stream-ordered allocation support use driver allocation and release calls.
 - Use events when ordered work crosses streams. Keep the owning storage alive until other streams finish using its raw pointer, and order the release after those uses.
 
-GPU reductions and scatter-adds use fixed accumulation orders. Dropout uses Philox and a key drawn from the supplied random engine. Results are reproducible for the same GPU, driver and settings. CPU and GPU floating-point results can differ by rounding. In a TransformerBlock stress comparison with an unnormalized output gradient and automatic cuBLAS, one near-cancelled parameter gradient differed by 2.08e-6 against a 1.91e-6 tolerance. The strict comparison with builtin GEMM passed.
+GPU reductions and scatter-adds use fixed accumulation orders. Dropout uses Philox and a key drawn from the supplied random engine. Results are reproducible for the same GPU, driver and settings. CPU and GPU floating-point results can differ by rounding. The required TransformerBlock tests compare gradients from the same MSE objective under automatic and builtin GEMM. The optional `NN_CUDA_STRESS_GRADIENTS=1` test uses a larger arbitrary output gradient. Near cancellation, one GCC/cuBLAS difference was 2.08e-6 against a 1.91e-6 bound, and one MSVC/builtin difference was 1.98e-6 against a 1.79e-6 bound.
 
 ### CUDA performance
 

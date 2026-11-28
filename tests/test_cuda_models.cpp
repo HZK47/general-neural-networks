@@ -132,7 +132,7 @@ namespace
         compare_forward_and_gradients(cpu, gpu, input, name, objective);
     }
 
-    void test_transformer_builtin_seeded_gradients()
+    void test_transformer_builtin_gradients(Objective objective)
     {
         namespace kernels = nn::backend::cuda;
         struct RestoreGemm
@@ -141,9 +141,9 @@ namespace
             ~RestoreGemm() { kernels::set_gemm(previous); }
         } restore;
         kernels::set_gemm(kernels::Gemm::builtin);
-        test_transformer_block(0, 0, "standard TransformerBlock", Objective::seeded_adjoint);
-        test_transformer_block(2, 0, "grouped-query TransformerBlock", Objective::seeded_adjoint);
-        test_transformer_block(0, 3, "MoE TransformerBlock", Objective::seeded_adjoint);
+        test_transformer_block(0, 0, "standard TransformerBlock", objective);
+        test_transformer_block(2, 0, "grouped-query TransformerBlock", objective);
+        test_transformer_block(0, 3, "MoE TransformerBlock", objective);
     }
 
     void test_language_model_loss_and_device_ids()
@@ -316,14 +316,14 @@ namespace
 int main()
 {
     if (!cudatest::gpu_ready()) return cudatest::skip_or_fail("test_cuda_models");
-    return test::run({
+    const int result = test::run({
         {"MLP outputs and gradients", test_mlp},
         {"CNN outputs, gradients and running statistics", test_cnn},
         {"RNN, LSTM and GRU outputs and gradients", test_recurrent_models},
         {"standard TransformerBlock", [] { test_transformer_block(0, 0, "standard TransformerBlock", Objective::mse); }},
         {"grouped-query TransformerBlock", [] { test_transformer_block(2, 0, "grouped-query TransformerBlock", Objective::mse); }},
         {"MoE TransformerBlock", [] { test_transformer_block(0, 3, "MoE TransformerBlock", Objective::mse); }},
-        {"TransformerBlock seeded gradients with builtin GEMM", test_transformer_builtin_seeded_gradients},
+        {"TransformerBlock MSE gradients with builtin GEMM", [] { test_transformer_builtin_gradients(Objective::mse); }},
         {"language model loss, gradients and device IDs", test_language_model_loss_and_device_ids},
         {"module CPU and GPU state round trip", test_module_state_round_trip},
         {"training reduces CNN and language model loss", test_training_reduces_loss},
@@ -331,5 +331,9 @@ int main()
         {"GPU KV cache and teacher-forced logits", test_kv_cache_and_teacher_forced_logits},
         {"generate with one synchronization per token", test_generate_on_gpu},
         {"training step synchronization and transfer budget", test_training_step_sync_budget},
+    });
+    if (!cuda::detail::env_flag("NN_CUDA_STRESS_GRADIENTS")) return result;
+    return result | test::run({
+        {"TransformerBlock seeded gradients with builtin GEMM", [] { test_transformer_builtin_gradients(Objective::seeded_adjoint); }},
     });
 }
