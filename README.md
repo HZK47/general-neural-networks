@@ -15,6 +15,7 @@ std::vector<float> scores = model.forward(board);
 
 - [Building](#building)
 - [The four levels](#the-four-levels)
+- [CUDA](#cuda)
 - [Feature catalog](#feature-catalog)
 - [Performance](#performance)
 - [Tests](#tests)
@@ -200,6 +201,68 @@ Transformer components: multi-head and grouped-query attention, rotary and learn
 
 Gaussian and uniform mutation, uniform and arithmetic crossover, tournament and rank selection, elitism, reproducible seeds, and parallel fitness evaluation. It also evolves activations, and topology by growing or pruning hidden neurons. `Population<Genome>` works with networks or with raw parameter vectors (`VectorGenome`). Networks in a population share one compiled architecture, so mutation never copies a configuration.
 
+## CUDA
+
+Copy `nn.hpp`, `nn_cuda.hpp` and `nn_cuda_kernels.hpp` into your project. Include `nn_cuda.hpp` and use the same C++17 build command. CUDA headers, nvcc and CUDA libraries at link time are unnecessary. On Linux with glibc older than 2.34, link `-ldl`. Windows x86-64 was tested with an RTX 4070 SUPER (compute capability 8.9) and driver 617.42. The backend requires driver R570 or newer, an x86-64 host and a GPU with compute capability 7.5 or higher. The Linux paths compile with GCC 15.2. GPU execution was verified on Windows.
+
+```cpp
+#include "nn_cuda.hpp"
+
+if (nn::cuda::available()) {
+    nn::NeuralNetwork net({64, 256, 256, 10}, nn::activation_id::relu);
+    nn::cuda::Network gpu(net);
+    gpu.forward_batch(inputs, batch_size, outputs);
+}
+```
+
+- **Level 1** uses `cuda::Network` for inference and training and `cuda::NetworkBatch` for population inference. Host-span methods transfer inputs and results. The device-pointer methods enqueue work on the supplied stream. Small supported networks use a single fused forward launch.
+- **Level 2** uses `model.to(nn::cuda::device())`, `tensor.to(device)` and the regular layer and optimizer APIs. Operands must already be on the same device. Class labels and embedding indices may stay in host vectors.
+- **Level 3** uses `cuda::Module::from_ptx` and `cuda::launch` with `Tensor::device_ptr()`. `cuda::compile` compiles CUDA source when NVRTC is installed. Record custom gradients with `nn::autograd::record`.
+- **Level 4** exposes devices, streams, events, memory limits, raw kernels, CUDA Graphs, and compiled execution plans. Use `backend::cuda::set_gemm` to choose builtin or cuBLAS GEMM and `set_tf32(true)` to enable reduced precision where supported. The default uses FP32 and selects cuBLAS for eligible layouts when it is available. TF32 is available through cuBLAS.
+
+Use `cuda::available()` before selecting a device and `cuda::unavailable_reason()` for the diagnostic. Set `NN_CUDA_DISABLE=1` or call `cuda::set_enabled(false)` to disable CUDA. The runnable tour is `main_cuda.cpp`.
+
+### Host synchronization
+
+- Tensor reads through `item()`, `to_vector()`, `to(Device::cpu())`, `ops::argmax` and `save_state` synchronize. `data()`, `at()` and `for_each_element()` are CPU-only.
+- Generation reads the last logits once per generated token. Mixture-of-experts routing reads the router output once per call. Embedding and language-model calls with device ID tensors read those IDs once.
+- Level-1 host-span forward, training, gradient and download methods synchronize. `fit` synchronizes once per epoch. `last_loss`, `to_network`, population host forward and `Buffer::download` also wait for results.
+- Explicit stream, event and device synchronization, `memory::empty_cache` and raw `backend::cuda::dot` synchronize. `cuda::debug::set_sync_after_launch(true)` also synchronizes at each launch. Devices without stream-ordered allocation support use driver allocation and release calls.
+- Use events when ordered work crosses streams. Keep the owning storage alive until other streams finish using its raw pointer, and order the release after those uses.
+
+GPU reductions and scatter-adds use fixed accumulation orders. Dropout uses Philox and a key drawn from the supplied random engine. Results are reproducible for the same GPU, driver and settings. CPU and GPU floating-point results can differ by rounding.
+
+### CUDA performance
+
+The measurements below are medians from `tests/bench_cuda.cpp`. The RTX 4070 SUPER was already at 100% utilization before the CUDA benchmark started. GPU timings reflect contention on the active Windows desktop.
+
+| Workload | CPU | GPU | Result |
+|---|---:|---:|---|
+| B1 FP32 GEMM, 1024 / 4096 | ? | 135 / 239 GFLOP/s builtin | 61.7% / 84.1% of cuBLAS, target met |
+| B2 Level-1 forward, batch 4096, resident | 0.979 ms | 11.179 ms | Below the 4? target |
+| B3 Fused Level-1 forward, batch 65536, resident | 0.590 ms | 7.595 ms | Below the 5? target |
+| B4 4096 networks ? 64 forwards, resident | ? | 44.567 ms | Above the 0.3 ms target |
+| B4 4096 networks ? 64 forwards, including upload and scoring | 2.973 ms | 73.856 ms | Below the 2? target |
+| B5 Level-1 training, batch 1024 | 2.044 ms | 98.412 ms | No crossover through batch 4096 |
+| B6 Transformer LM 128-token forward | 14.722 ms | 656.204 ms | Below the 3? target |
+| B6 Transformer LM training step | 57.170 ms | 2328.696 ms | Below the 3? target |
+
+The CPU regression check (B7) exceeded its 3% budget under the test conditions. Identical baseline binaries already differed by more than 3% on eight rows before the changes. The comparison against a baseline rerun also exceeded 3% on unchanged raw CPU GEMM rows. Workspace forward, compiled-plan execution and CPU inference retained zero allocations per operation in the measured hot paths.
+
+Nsight Systems recorded 2.06 ms of CPU launch calls for the B6 forward path and 7.13 ms for training. The synchronization waits were 597 ms and 2330 ms. The trace showed long gaps in GPU execution while the desktop GPU was saturated.
+
+| Level-1 workload with host spans | Measured GPU crossover |
+|---|---|
+| Forward, `{64,256,256,10}` | None through batch 4096 |
+| Forward, `{9,16,16,9}` | None through batch 4096 |
+| Training, `{64,128,128,10}` | None through batch 4096 |
+
+At batch one (B8), observed host-to-host forward took 3.233 ?s CPU and 76.540 ?s GPU for the wide network, and 0.107 ?s CPU and 36.565 ms GPU for the small network under load. The raw results, including graph replay and the profiler summary, are in `tests/data/bench_cuda.txt`.
+
+### CUDA limitations
+
+GPU execution uses FP32. FP16, BF16, int8, sparse kernels, multi-GPU collectives and peer copies are outside this backend. Device indices are supported and cross-device tensor operations require explicit placement. CUDA Graphs cover Level-1 forward and compiled plans. Level-1 GPU engines require supported dense layers and built-in activations, aggregations, optimizers and losses. Level-1 custom neuron/layer attributes, custom aggregations and activations, training constraints and callback losses are outside the CUDA path. GPU execution on Linux and macOS is outside the verification matrix.
+
 ## Performance
 
 Measured on an AMD Ryzen 9 9950X (16 cores, 32 threads, AVX-512) under Windows 11 with GCC 15.2 (MSYS2 UCRT64), `-std=c++17 -O2 -static`. Each figure is the median of 5 runs. The raw output is in `tests/data/`, and `tests/run_tests.sh --bench` reproduces it. The "Original" column was recorded with the original library's header (`tests/data/bench_baseline.txt`) before that header was removed from the repository, so it can no longer be re-run.
@@ -256,6 +319,16 @@ tests/run_tests.sh --bench    # also run the benchmarks
 
 All 51 test cases pass with GCC 15.2 (`-Wall -Wextra -Wpedantic -Wshadow`) and MSVC 19.50 (`/W4 /permissive-`), with no warnings from either.
 
+Run `tests/run_tests.sh --cuda` to build and require the CUDA tests. Use `--only test_cuda_tensor` to select a program, `--bench-cuda --only bench_cuda` to refresh the CUDA benchmark data, or `-DNN_CUDA_REQUIRED=ON` for a GPU-required CTest build. The PTX freshness check runs without a GPU.
+
+| CUDA test | Coverage |
+|---|---|
+| `test_cuda_embed` | PTX assembly, source hash and line-ending normalization |
+| `test_cuda_runtime`, `test_cuda_exit`, `test_cuda_multi_tu` | Driver loading, streams, memory, exit safety and multiple translation units |
+| `test_cuda_kernels`, `test_cuda_network` | Raw kernels, Level-1 inference, training and population batching |
+| `test_cuda_tensor`, `test_cuda_models` | Tensor operations, gradients, models, and synchronization budgets |
+| `test_cuda_control` | CUDA Graphs, compiled plans and custom kernels |
+
 ## Design
 
 - **One computational core.** The activation catalog (vector forward, backward and parameter-gradient kernels) is used by Level-1 networks, tensor operations, graph plans and the original free functions. Loss and optimizer rules are span kernels shared by flat parameter vectors and tensors. Matrix work always goes through `backend::cpu::gemm`/`gemv`.
@@ -284,6 +357,10 @@ All 51 test cases pass with GCC 15.2 (`-Wall -Wextra -Wpedantic -Wshadow`) and M
 - **MinGW.** MinGW-w64 runtimes (observed with GCC 15.2 / UCRT64) corrupt the heap when destructors of `thread_local` objects run at thread exit. On MinGW the library therefore keeps per-thread scratch buffers until the process ends.
 
 ## Project layout
+
+- `nn_cuda.hpp` provides the opt-in CUDA API and `nn_cuda_kernels.hpp` embeds the PTX.
+- `cuda/` contains the kernel sources and `tools/cuda_embed.cpp` regenerates the PTX header with NVRTC.
+- `main_cuda.cpp` demonstrates the four CUDA API levels.
 
 ```text
 nn.hpp        the library
