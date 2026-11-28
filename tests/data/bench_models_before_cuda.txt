@@ -1,0 +1,51 @@
+CPU kernels: avx512, 32 threads in the pool
+
+-- GEMM (C = A B, square n)
+scalar threads=1 n=64                             29503.7 ns/op      0.00 allocs/op     17.77 GFLOP/s
+scalar threads=1 n=256                          1550061.0 ns/op      0.00 allocs/op     21.65 GFLOP/s
+scalar threads=1 n=1024                        93731625.0 ns/op      0.00 allocs/op     22.91 GFLOP/s
+scalar threads=32 n=64                            26458.0 ns/op      0.00 allocs/op     19.82 GFLOP/s
+scalar threads=32 n=256                          320591.0 ns/op      0.00 allocs/op    104.66 GFLOP/s
+scalar threads=32 n=1024                        7313750.0 ns/op      0.00 allocs/op    293.62 GFLOP/s
+avx2 threads=1 n=64                                6824.3 ns/op      0.00 allocs/op     76.83 GFLOP/s
+avx2 threads=1 n=256                             272554.0 ns/op      0.00 allocs/op    123.11 GFLOP/s
+avx2 threads=1 n=1024                          15868650.0 ns/op      0.00 allocs/op    135.33 GFLOP/s
+avx2 threads=32 n=64                               7863.0 ns/op      0.00 allocs/op     66.68 GFLOP/s
+avx2 threads=32 n=256                             92044.0 ns/op      0.00 allocs/op    364.55 GFLOP/s
+avx2 threads=32 n=1024                          2209500.0 ns/op      0.00 allocs/op    971.93 GFLOP/s
+avx512 threads=1 n=64                              5180.6 ns/op      0.00 allocs/op    101.20 GFLOP/s
+avx512 threads=1 n=256                           156007.0 ns/op      0.00 allocs/op    215.08 GFLOP/s
+avx512 threads=1 n=1024                         9137025.0 ns/op      0.00 allocs/op    235.03 GFLOP/s
+avx512 threads=32 n=64                             5139.3 ns/op      0.00 allocs/op    102.02 GFLOP/s
+avx512 threads=32 n=256                           75166.0 ns/op      0.00 allocs/op    446.40 GFLOP/s
+avx512 threads=32 n=1024                        1747050.0 ns/op      0.00 allocs/op   1229.21 GFLOP/s
+
+-- Level-1 forward by instruction set (workspace path)
+game net scalar                                     150.3 ns/op      0.00 allocs/op
+game net avx2                                        94.3 ns/op      0.00 allocs/op
+game net avx512                                     114.1 ns/op      0.00 allocs/op
+medium net scalar                                 34468.1 ns/op      0.00 allocs/op
+medium net avx2                                   14173.1 ns/op      0.00 allocs/op
+medium net avx512                                 14289.0 ns/op      0.00 allocs/op
+
+-- Batch inference and evolution, 1 thread vs all threads
+forward_batch 4096 x {64,256,256,10} threads=1    5041040.0 ns/op      0.00 allocs/op      0.00 Mrows/s x1e-3
+forward_batch 4096 x {64,256,256,10} threads=32     573260.0 ns/op      0.00 allocs/op      0.01 Mrows/s x1e-3
+population 4096 x 64 evals threads=1           29064266.7 ns/op      0.00 allocs/op
+population 4096 x 64 evals threads=32           1699533.3 ns/op      0.00 allocs/op
+next_generation (4096, mutation + crossover)   12602600.0 ns/op   4098.00 allocs/op
+
+-- int8 vs float32 inference (single vector)
+float32 {1024,2048,1024}                         179390.5 ns/op      0.00 allocs/op     46.76 GFLOP/s
+int8    {1024,2048,1024}                          67956.0 ns/op      0.00 allocs/op    123.44 GOP/s
+
+-- Graph: compiled plan vs tensor path (batch 32, 3 linear layers + residual)
+plan.run (workspace)                             139819.9 ns/op      0.00 allocs/op
+graph.forward (tensors, no grad)                 165821.0 ns/op     91.00 allocs/op
+
+-- Transformer LM (dim 256, 4 layers, 8 heads, vocab 512)
+forward 1 x 128 tokens                         11019090.0 ns/op   1943.00 allocs/op      0.00 tokens/us x1e-3
+train step 1 x 128 tokens                      38747440.0 ns/op   4369.00 allocs/op
+generate 64 tokens with KV cache               37801600.0 ns/op 137577.00 allocs/op      0.00 tokens/ms x1e-3
+generate 64 tokens recomputing the prefix     331510700.0 ns/op 124356.00 allocs/op
+   KV cache speed-up: 8.8x

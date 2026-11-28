@@ -321,6 +321,16 @@ namespace
         CHECK(nn::NeuralNetwork::load(file).forward(x) == net.forward(x));
     }
 
+    void test_backend_hooks()
+    {
+        const auto optimizer = nn::optimizers::adam();
+        const auto *stateful = optimizer.target<nn::optimizers::Stateful>();
+        CHECK(stateful != nullptr);
+        CHECK(stateful->settings.kind == nn::optimizers::Kind::adam);
+        const nn::NeuralNetwork net({2u, 4u, 4u, 1u}, nn::activation_id::relu);
+        CHECK(net.compiled_plan()->layers.size() == 3);
+    }
+
     void test_initializers()
     {
         std::mt19937 rng(3);
@@ -362,6 +372,7 @@ int main()
         {"batched, multithreaded and concurrent inference", test_batching_and_threads},
         {"optimizers, regularization, clipping, constraints", test_training_options},
         {"stochastic attributes and version-2 persistence", test_stochastic_attributes},
+        {"Level-1 backend hooks", test_backend_hooks},
         {"initializers", test_initializers},
     });
 }

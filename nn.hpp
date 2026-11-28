@@ -77,6 +77,20 @@
 
 namespace nn
 {
+    struct Device
+    {
+        enum class Type : std::uint8_t { cpu, cuda };
+        Type type = Type::cpu;
+        int index = 0;
+
+        static constexpr Device cpu() { return {}; }
+        static constexpr Device cuda(int i = 0) { return {Type::cuda, i}; }
+        constexpr bool is_cpu() const { return type == Type::cpu; }
+        std::string str() const { return is_cpu() ? "cpu" : "cuda:" + std::to_string(index); }
+
+        friend constexpr bool operator==(Device a, Device b) { return a.type == b.type && a.index == b.index; }
+        friend constexpr bool operator!=(Device a, Device b) { return !(a == b); }
+    };
     // =====================================================================================
     // Small span type (C++17 has no std::span)
     // =====================================================================================
@@ -4209,14 +4223,22 @@ namespace nn
     {
         // A stateful optimizer usable as TrainingOptions::optimizer. Copies of the returned
         // function share one state, so use one per network.
-        inline Optimizer make(Settings settings)
+        struct Stateful
         {
-            auto state = std::make_shared<State>();
-            return [settings, state](std::vector<float> &w, const std::vector<double> &g, double lr) {
+            Settings settings;
+            std::shared_ptr<State> state;
+
+            void operator()(std::vector<float> &w, const std::vector<double> &g, double lr) const
+            {
                 if (w.size() != g.size() || !std::isfinite(lr) || lr <= 0.0)
                     throw std::invalid_argument("Optimizer requires matching parameters and gradients and a positive finite learning rate");
                 update(settings, *state, w.data(), g.data(), w.size(), lr);
-            };
+            }
+        };
+
+        inline Optimizer make(Settings settings)
+        {
+            return Stateful{settings, std::make_shared<State>()};
         }
 
         inline Optimizer sgd(double momentum = 0.0, bool nesterov = false, double weight_decay = 0.0)
@@ -4560,6 +4582,7 @@ namespace nn
         std::vector<std::vector<float>> forward_batch(const std::vector<std::vector<float>> &inputs) const;
 
         // ---- Parameters (flat view; see the class comment for the order) -----------------
+        const std::shared_ptr<const detail::Plan> &compiled_plan() const { return m_plan; }
         std::size_t parameter_count() const { return m_params.size(); }
         Span<float> parameters() { return {m_params.data(), m_params.size()}; }
         Span<const float> parameters() const { return {m_params.data(), m_params.size()}; }
@@ -6073,11 +6096,16 @@ namespace nn
             std::vector<float> owned; // empty when borrowed
             float *data = nullptr;
             std::size_t size = 0;
+            Device device{};
+            void (*release)(float *, std::size_t, Device, void *) = nullptr;
+            void *context = nullptr;
 
             explicit Storage(std::size_t n) : owned(BufferPool::local().take(n)), data(owned.data()), size(n) {}
             Storage(float *borrowed, std::size_t n) : data(borrowed), size(n) {}
             ~Storage()
             {
+                if (release)
+                    release(data, size, device, context);
                 if (!owned.empty() && BufferPool::alive())
                     BufferPool::local().give(std::move(owned));
             }
@@ -6145,6 +6173,13 @@ namespace nn
         static Tensor ones(const Shape &shape) { return Tensor(shape, 1.0f); }
         static Tensor full(const Shape &shape, float value) { return Tensor(shape, value); }
         static Tensor scalar(float value) { return Tensor(Shape{}, value); }
+        static Tensor empty(const Shape &shape, Device device);
+        static Tensor zeros(const Shape &shape, Device device) { return empty(shape, device).fill(0.0f); }
+        static Tensor ones(const Shape &shape, Device device) { return empty(shape, device).fill(1.0f); }
+        static Tensor full(const Shape &shape, float value, Device device) { return empty(shape, device).fill(value); }
+        static Tensor empty_like(const Tensor &t) { return empty(t.shape(), t.device()); }
+        static Tensor zeros_like(const Tensor &t) { return zeros(t.shape(), t.device()); }
+        Tensor to(Device destination) const;
 
         // Copies `values` (row-major) into a new tensor of `shape`.
         static Tensor from(const Shape &shape, const std::vector<float> &values)
@@ -6214,47 +6249,38 @@ namespace nn
             return true;
         }
         // Pointer to the first element. Index with strides() unless is_contiguous().
-        float *data() const { return impl().storage->data + impl().offset; }
+        Device device() const { return impl().storage->device; }
+        float *device_ptr() const
+        {
+            const auto &t = impl();
+            return t.offset ? t.storage->data + t.offset : t.storage->data;
+        }
+        float *data() const
+        {
+            const auto &t = impl();
+            if (!t.storage->device.is_cpu())
+                throw std::logic_error("Tensor::data() on a " + t.storage->device.str() + " tensor; use to(nn::Device::cpu()) or device_ptr()");
+            return t.offset ? t.storage->data + t.offset : t.storage->data;
+        }
         // True when both tensors use the same storage.
         bool shares_storage(const Tensor &other) const { return defined() && other.defined() && m->storage == other.m->storage; }
         // Identity of the underlying tensor object (equal for copies of this handle).
         const void *id() const { return m.get(); }
 
         // Value of a one-element tensor.
-        float item() const
-        {
-            if (numel() != 1)
-                throw std::invalid_argument("item() requires a tensor with one element");
-            return data()[0];
-        }
+        float item() const;
 
         // Element at a multi-index.
         float at(std::initializer_list<std::size_t> index) const { return data()[offset_of(index)]; }
         float &at(std::initializer_list<std::size_t> index) { return data()[offset_of(index)]; }
 
         // All values in row-major order.
-        std::vector<float> to_vector() const
-        {
-            const Tensor c = contiguous();
-            return std::vector<float>(c.data(), c.data() + c.numel());
-        }
+        std::vector<float> to_vector() const;
 
         // ---- Values (these do not record gradients) ----------------------------------------
-        Tensor &fill(float value)
-        {
-            for_each_element([&](float &x) { x = value; });
-            return *this;
-        }
+        Tensor &fill(float value);
         // Copies values from `source` (same number of elements, row-major order).
-        Tensor &copy_from(const Tensor &source)
-        {
-            if (source.numel() != numel())
-                throw std::invalid_argument("copy_from: element counts differ");
-            const Tensor src = source.contiguous();
-            const float *p = src.data();
-            for_each_element([&](float &x) { x = *p++; });
-            return *this;
-        }
+        Tensor &copy_from(const Tensor &source);
 
         // ---- Autograd ----------------------------------------------------------------------
         // Marks a leaf tensor as trainable (true): backward() will accumulate its gradient.
@@ -6274,7 +6300,12 @@ namespace nn
             g.m = impl().grad;
             return g;
         }
-        void set_grad(const Tensor &g) { impl().grad = g.m; }
+        void set_grad(const Tensor &g)
+        {
+            if (g.defined() && (g.device() != device() || g.shape() != shape()))
+                throw std::invalid_argument("Tensor::set_grad: expected a gradient with the tensor's shape and device");
+            impl().grad = g.m;
+        }
         void zero_grad() { impl().grad.reset(); }
         const std::shared_ptr<autograd::Node> &node() const { return impl().node; }
 
@@ -6353,6 +6384,8 @@ namespace nn
         // Builds a view of this tensor's storage (used by view operations).
         Tensor make_view(const Shape &shape, const std::vector<std::ptrdiff_t> &strides, std::size_t offset) const
         {
+            if (!device().is_cpu() && shape.size() > 8)
+                throw std::invalid_argument("Device tensors support at most 8 axes");
             Tensor t;
             t.m = std::make_shared<detail::TensorImpl>();
             t.m->storage = impl().storage;
@@ -6380,6 +6413,185 @@ namespace nn
             return std::size_t(off);
         }
     };
+
+    namespace backend
+    {
+        enum class BinaryOp : std::uint8_t { add, sub, mul, div, maximum, minimum, greater_equal, mul_complement, less_equal };
+        enum class UnaryOp : std::uint8_t { add_scalar, mul_scalar, pow, log, sqrt, reciprocal, clamp, zero_mask };
+
+        struct Indices { virtual ~Indices() = default; };
+
+        struct ConvGeometry
+        {
+            std::size_t channels, height, width, kh, kw, oh, ow, stride, padding, dilation;
+        };
+
+        class Kernels
+        {
+        public:
+            virtual ~Kernels() = default;
+            virtual std::shared_ptr<detail::Storage> allocate(Device device, std::size_t count) = 0;
+            virtual void copy(const Tensor &dst, const Tensor &src) = 0;
+            virtual void transfer(const Tensor &dst, const Tensor &src) = 0;
+            virtual void fill(const Tensor &dst, float value) = 0;
+            virtual void binary(BinaryOp op, const Tensor &a, const Tensor &b, const Tensor &out) = 0;
+            virtual void unary(UnaryOp op, const Tensor &x, const Tensor &out, float p0, float p1) = 0;
+            virtual void unary_backward(UnaryOp op, const Tensor &x, const Tensor &y, const Tensor &g,
+                                        const Tensor &gx, float p0, float p1) = 0;
+            virtual void sum_to(const Tensor &g, const Tensor &out) = 0;
+            virtual void add_into(const Tensor &dst, const Tensor &src) = 0;
+            virtual void masked_fill(const Tensor &x, const Tensor &mask, float value, const Tensor &out) = 0;
+            virtual float item(const Tensor &x) = 0;
+            virtual void upload_small(const Tensor &dst, const float *values) = 0;
+            virtual void activation(unsigned id, const Tensor &x, const Tensor &y, const Tensor &params) = 0;
+            virtual void activation_backward(unsigned id, const Tensor &x, const Tensor &y, const Tensor &g,
+                                             const Tensor &gx, const Tensor &params, const Tensor &gp) = 0;
+            virtual void step(const Tensor &x, const Tensor &y, float threshold, bool sign) = 0;
+            virtual void step_backward(const Tensor &x, const Tensor &g, const Tensor &gx, float threshold,
+                                       unsigned surrogate, float k, bool sign) = 0;
+            virtual void layer_activation(unsigned id, const Tensor &x, const Tensor &y) = 0;
+            virtual void layer_activation_backward(unsigned id, const Tensor &y, const Tensor &gx) = 0;
+            virtual void sum_axis(const Tensor &x, std::size_t outer, std::size_t n, std::size_t inner, const Tensor &out) = 0;
+            virtual std::shared_ptr<Indices> max_axis(const Tensor &x, std::size_t outer, std::size_t n,
+                                                      std::size_t inner, bool minimum, const Tensor &out) = 0;
+            virtual void max_axis_backward(const Indices &indices, const Tensor &g, std::size_t n,
+                                           std::size_t inner, const Tensor &gx) = 0;
+            virtual std::vector<std::size_t> argmax_rows(const Tensor &x) = 0;
+            virtual void gemm(std::size_t m, std::size_t n, std::size_t k, cpu::MatrixView a, cpu::MatrixView b,
+                              float *c, std::size_t ldc, float beta, Device device) = 0;
+            virtual void gather_rows(const Tensor &x, const std::vector<std::size_t> &rows, std::size_t width, const Tensor &out) = 0;
+            virtual void scatter_add_rows(const Tensor &dst, const std::vector<std::size_t> &rows, std::size_t width, const Tensor &src) = 0;
+            virtual void dropout_mask(const Tensor &mask, float p, std::mt19937 &rng) = 0;
+            virtual void rope(const Tensor &x, std::size_t start, float base, bool inverse, const Tensor &y) = 0;
+            virtual void fill_causal_mask(const Tensor &mask) = 0;
+            virtual void loss(losses::Kind kind, float param, const Tensor &x, const Tensor &t, std::size_t width,
+                              const Tensor &out, const Tensor &grad) = 0;
+            virtual void class_loss(const Tensor &logits, const std::vector<std::size_t> &targets, float smoothing,
+                                    std::size_t ignore_index, bool nll, const Tensor &out, const Tensor &grad) = 0;
+            virtual void optimizer_update(const optimizers::Settings &settings, std::uint64_t step, const Tensor &w,
+                                          const Tensor &g, const Tensor &m, const Tensor &v, const Tensor &extra, double lr) = 0;
+            virtual void clip_total_norm(const std::vector<Tensor> &grads, double max_norm) = 0;
+            virtual void normalize(const Tensor &x, const Tensor &gamma, const Tensor &beta, float eps, bool rms,
+                                   const Tensor &y, const Tensor &normalized, const Tensor &rstd) = 0;
+            virtual void normalize_backward(const Tensor &x, const Tensor &normalized, const Tensor &rstd, const Tensor &gamma,
+                                            const Tensor &g, bool rms, const Tensor &gx, const Tensor &ggamma, const Tensor &gbeta) = 0;
+            virtual void im2col(const float *x, const ConvGeometry &shape, float *cols, Device device) = 0;
+            virtual void col2im(const float *cols, const ConvGeometry &shape, float *x, Device device) = 0;
+            virtual std::shared_ptr<Indices> pool(const Tensor &x, const ConvGeometry &shape, bool average, const Tensor &out) = 0;
+            virtual void pool_backward(const Tensor &g, const ConvGeometry &shape, bool average, const Indices &indices,
+                                       const Tensor &gx) = 0;
+        };
+
+        inline std::atomic<Kernels *> &device_backend(Device::Type type)
+        {
+            static std::atomic<Kernels *> table[2]{};
+            const auto index = static_cast<std::size_t>(type);
+            if (index >= 2)
+                throw std::invalid_argument("Unknown device type");
+            return table[index];
+        }
+
+        inline void register_kernels(Device::Type type, Kernels *kernels)
+        {
+            device_backend(type).store(kernels, std::memory_order_release);
+        }
+
+        inline Kernels &kernels(Device device)
+        {
+            auto *k = device_backend(device.type).load(std::memory_order_acquire);
+            if (!k)
+                throw std::invalid_argument("No backend for " + device.str() + "; include nn_cuda.hpp");
+            return *k;
+        }
+    }
+
+    namespace detail
+    {
+        inline Device common_device(const char *op, std::initializer_list<const Tensor *> operands)
+        {
+            const Tensor *first = nullptr;
+            for (const Tensor *operand : operands)
+            {
+                if (!operand || !operand->defined())
+                    continue;
+                if (first && first->device() != operand->device())
+                    throw std::invalid_argument(std::string(op) + ": tensors on " + first->device().str() +
+                                                " and " + operand->device().str());
+                first = operand;
+            }
+            return first ? first->device() : Device::cpu();
+        }
+    }
+
+    inline Tensor Tensor::empty(const Shape &shape, Device device)
+    {
+        if (device.is_cpu())
+            return empty(shape);
+        auto &kernels = backend::kernels(device);
+        if (shape.size() > 8)
+            throw std::invalid_argument("Device tensors support at most 8 axes");
+        Tensor t;
+        t.m = std::make_shared<detail::TensorImpl>();
+        t.m->storage = kernels.allocate(device, detail::numel(shape));
+        t.m->shape = shape;
+        t.m->strides = detail::contiguous_strides(shape);
+        return t;
+    }
+
+    inline Tensor &Tensor::fill(float value)
+    {
+        if (device().is_cpu())
+            for_each_element([&](float &x) { x = value; });
+        else
+            backend::kernels(device()).fill(*this, value);
+        return *this;
+    }
+
+    inline Tensor &Tensor::copy_from(const Tensor &source)
+    {
+        if (source.numel() != numel())
+            throw std::invalid_argument("copy_from: element counts differ");
+        const Device dst = device(), src = source.device();
+        if (src == dst)
+        {
+            if (dst.is_cpu())
+            {
+                const Tensor contiguous = source.contiguous();
+                const float *p = contiguous.data();
+                for_each_element([&](float &x) { x = *p++; });
+            }
+            else
+                backend::kernels(dst).copy(*this, source);
+            return *this;
+        }
+
+        if (!src.is_cpu() && !dst.is_cpu())
+            detail::common_device("copy_from", {this, &source});
+        auto &kernels = backend::kernels(dst.is_cpu() ? src : dst);
+        const Tensor contiguous = source.contiguous();
+        if (is_contiguous())
+            kernels.transfer(*this, contiguous);
+        else
+        {
+            Tensor staging = empty(shape(), dst);
+            kernels.transfer(staging, contiguous);
+            copy_from(staging);
+        }
+        return *this;
+    }
+
+    inline float Tensor::item() const
+    {
+        if (numel() != 1)
+            throw std::invalid_argument("item() requires a tensor with one element");
+        return device().is_cpu() ? data()[0] : backend::kernels(device()).item(*this);
+    }
+
+    inline std::vector<float> Tensor::to_vector() const
+    {
+        const Tensor c = device().is_cpu() ? contiguous() : to(Device::cpu());
+        return std::vector<float>(c.data(), c.data() + c.numel());
+    }
 
     // =====================================================================================
     // Autograd engine
@@ -6437,10 +6649,12 @@ namespace nn
             {
                 if (root.numel() != 1)
                     throw std::invalid_argument("backward() without a gradient requires a one-element tensor");
-                start = Tensor::ones(root.shape());
+                start = Tensor::ones(root.shape(), root.device());
             }
             if (start.shape() != root.shape())
                 throw std::invalid_argument("backward() gradient shape does not match the tensor");
+
+            detail::common_device("backward", {&root, &start});
 
             // Topological order by iterative depth-first search. Tensor handles are kept so
             // leaf gradients can be stored; impl pointers identify tensors.
@@ -6486,13 +6700,15 @@ namespace nn
                     Tensor existing = t.grad();
                     if (!existing.defined())
                     {
-                        Tensor copy = Tensor::empty(t.shape());
-                        std::copy(src.data(), src.data() + src.numel(), copy.data());
+                        Tensor copy = Tensor::empty_like(t);
+                        copy.copy_from(src);
                         t.set_grad(copy);
                     }
-                    else
+                    else if (t.device().is_cpu())
                         for (std::size_t k = 0, n = existing.numel(); k < n; ++k)
                             existing.data()[k] += src.data()[k];
+                    else
+                        backend::kernels(t.device()).add_into(existing, src);
                     continue;
                 }
                 std::vector<Tensor> input_grads;
@@ -6508,6 +6724,9 @@ namespace nn
                         continue;
                     if (input_grads[i].shape() != inputs[i].shape())
                         throw std::logic_error(std::string("Gradient shape mismatch in backward of ") + t.node()->name);
+                    if (input_grads[i].device() != inputs[i].device())
+                        throw std::invalid_argument(std::string("Gradient device mismatch in backward of ") + t.node()->name +
+                                                    ": got " + input_grads[i].device().str() + " for " + inputs[i].device().str());
                     const detail::TensorImpl *target = &inputs[i].impl();
                     auto existing = grads.find(target);
                     if (existing == grads.end())
@@ -6515,10 +6734,13 @@ namespace nn
                     else
                     {
                         // Sum gradients from several uses into a fresh contiguous tensor.
-                        Tensor sum = Tensor::empty(inputs[i].shape());
+                        Tensor sum = Tensor::empty_like(inputs[i]);
                         const Tensor a = existing->second.contiguous(), b = input_grads[i].contiguous();
-                        for (std::size_t k = 0, n = sum.numel(); k < n; ++k)
-                            sum.data()[k] = a.data()[k] + b.data()[k];
+                        if (sum.device().is_cpu())
+                            for (std::size_t k = 0, n = sum.numel(); k < n; ++k)
+                                sum.data()[k] = a.data()[k] + b.data()[k];
+                        else
+                            backend::kernels(sum.device()).binary(backend::BinaryOp::add, a, b, sum);
                         existing->second = sum;
                     }
                 }
@@ -6563,6 +6785,22 @@ namespace nn
     }
 
     inline void Tensor::backward(const Tensor &gradient) const { autograd::backward(*this, gradient); }
+
+    inline Tensor Tensor::to(Device destination) const
+    {
+        if (device() == destination)
+            return *this;
+        if (!device().is_cpu() && !destination.is_cpu())
+            throw std::invalid_argument("Tensor::to: tensors on " + device().str() + " and " + destination.str());
+        Tensor result = empty(shape(), destination);
+        {
+            autograd::NoGradGuard guard;
+            result.copy_from(*this);
+        }
+        return autograd::record(result, "to", {*this}, [source = device()](const Tensor &g) {
+            return std::vector<Tensor>{g.to(source)};
+        });
+    }
 
     // =====================================================================================
     // Elementwise machinery (broadcasting, strided iteration)
@@ -6680,12 +6918,40 @@ namespace nn
             return out;
         }
 
+        template <typename F>
+        Tensor binary_values(const char *name, backend::BinaryOp op, const Tensor &a, const Tensor &b, F f)
+        {
+            const Device d = common_device(name, {&a, &b});
+            if (d.is_cpu())
+                return binary_map(a, b, f);
+            const Shape shape = broadcast_shape(a.shape(), b.shape());
+            Tensor out = Tensor::empty(shape, d);
+            backend::kernels(d).binary(op, a.expand(shape), b.expand(shape), out);
+            return out;
+        }
+
+        inline Tensor masked_values(const Tensor &x, const Tensor &mask, float value)
+        {
+            const Device d = common_device("masked_fill", {&x, &mask});
+            if (d.is_cpu())
+                return binary_map(x, mask, [value](float v, float m) { return m != 0.0f ? value : v; });
+            const Shape shape = broadcast_shape(x.shape(), mask.shape());
+            Tensor out = Tensor::empty(shape, d);
+            backend::kernels(d).masked_fill(x.expand(shape), mask.expand(shape), value, out);
+            return out;
+        }
+
         // Sums `g` (a gradient of a broadcast result) down to `shape`.
         inline Tensor sum_to(const Tensor &g, const Shape &shape)
         {
             if (g.shape() == shape)
                 return g;
-            Tensor out = Tensor::zeros(shape);
+            Tensor out = Tensor::zeros(shape, g.device());
+            if (!g.device().is_cpu())
+            {
+                backend::kernels(g.device()).sum_to(g, out);
+                return out;
+            }
             const Shape &gs = g.shape();
             // Strides of `out` as seen from g's shape: 0 where out was broadcast.
             std::vector<std::ptrdiff_t> so(gs.size(), 0);
@@ -6707,6 +6973,12 @@ namespace nn
         // Adds `src` into the (possibly strided) view `dst`, element by element.
         inline void add_into(const Tensor &dst, const Tensor &src)
         {
+            const Device d = common_device("add_into", {&dst, &src});
+            if (!d.is_cpu())
+            {
+                backend::kernels(d).add_into(dst, src);
+                return;
+            }
             const Tensor s = src.contiguous();
             const float *p = s.data();
             dst.for_each_element([&](float &x) { x += *p++; });
@@ -6721,7 +6993,7 @@ namespace nn
         inline Tensor record_view(Tensor out, const Tensor &input, const char *name, std::function<Tensor(const Tensor &)> same_view)
         {
             return autograd::record(out, name, {input}, [shape = input.shape(), same_view](const Tensor &g) {
-                Tensor gx = Tensor::zeros(shape);
+                Tensor gx = Tensor::zeros(shape, g.device());
                 add_into(same_view(gx), g);
                 return std::vector<Tensor>{gx};
             });
@@ -6737,9 +7009,14 @@ namespace nn
 
     inline Tensor Tensor::clone() const
     {
-        Tensor out = Tensor::empty(shape());
-        float *o = out.data();
-        for_each_element([&](float &x) { *o++ = x; });
+        Tensor out = Tensor::empty_like(*this);
+        if (device().is_cpu())
+        {
+            float *o = out.data();
+            for_each_element([&](float &x) { *o++ = x; });
+        }
+        else
+            backend::kernels(device()).copy(out, *this);
         return autograd::record(out, "clone", {*this}, [](const Tensor &g) { return std::vector<Tensor>{g}; });
     }
 
@@ -6872,7 +7149,7 @@ namespace nn
         // ---- Arithmetic with broadcasting -------------------------------------------------
         inline Tensor add(const Tensor &a, const Tensor &b)
         {
-            Tensor out = detail::binary_map(a, b, [](float x, float y) { return x + y; });
+            Tensor out = detail::binary_values("add", backend::BinaryOp::add, a, b, [](float x, float y) { return x + y; });
             return autograd::record(out, "add", {a, b}, [sa = a.shape(), sb = b.shape()](const Tensor &g) {
                 return std::vector<Tensor>{detail::sum_to(g, sa), detail::sum_to(g, sb)};
             });
@@ -6880,50 +7157,65 @@ namespace nn
 
         inline Tensor sub(const Tensor &a, const Tensor &b)
         {
-            Tensor out = detail::binary_map(a, b, [](float x, float y) { return x - y; });
+            Tensor out = detail::binary_values("sub", backend::BinaryOp::sub, a, b, [](float x, float y) { return x - y; });
             return autograd::record(out, "sub", {a, b}, [sa = a.shape(), sb = b.shape()](const Tensor &g) {
-                Tensor neg = detail::unary_map(g, [](float v) { return -v; });
+                Tensor neg;
+                if (g.device().is_cpu())
+                    neg = detail::unary_map(g, [](float v) { return -v; });
+                else
+                {
+                    neg = Tensor::empty_like(g);
+                    backend::kernels(g.device()).unary(backend::UnaryOp::mul_scalar, g, neg, -1.0f, 0.0f);
+                }
                 return std::vector<Tensor>{detail::sum_to(g, sa), detail::sum_to(neg, sb)};
             });
         }
 
         inline Tensor mul(const Tensor &a, const Tensor &b)
         {
-            Tensor out = detail::binary_map(a, b, [](float x, float y) { return x * y; });
+            Tensor out = detail::binary_values("mul", backend::BinaryOp::mul, a, b, [](float x, float y) { return x * y; });
             return autograd::record(out, "mul", {a, b}, [a = a.detach(), b = b.detach()](const Tensor &g) {
-                return std::vector<Tensor>{detail::sum_to(detail::binary_map(g, b, [](float u, float v) { return u * v; }), a.shape()),
-                                           detail::sum_to(detail::binary_map(g, a, [](float u, float v) { return u * v; }), b.shape())};
+                return std::vector<Tensor>{detail::sum_to(detail::binary_values("mul", backend::BinaryOp::mul, g, b, [](float u, float v) { return u * v; }), a.shape()),
+                                           detail::sum_to(detail::binary_values("mul", backend::BinaryOp::mul, g, a, [](float u, float v) { return u * v; }), b.shape())};
             });
         }
 
         inline Tensor div(const Tensor &a, const Tensor &b)
         {
-            Tensor out = detail::binary_map(a, b, [](float x, float y) { return x / y; });
+            Tensor out = detail::binary_values("div", backend::BinaryOp::div, a, b, [](float x, float y) { return x / y; });
             return autograd::record(out, "div", {a, b}, [a = a.detach(), b = b.detach(), out = out.detach()](const Tensor &g) {
-                Tensor ga = detail::binary_map(g, b, [](float u, float v) { return u / v; });
-                Tensor gb = detail::binary_map(ga, out, [](float u, float v) { return -u * v; });
+                Tensor ga = detail::binary_values("div", backend::BinaryOp::div, g, b, [](float u, float v) { return u / v; });
+                Tensor gb;
+                if (g.device().is_cpu())
+                    gb = detail::binary_map(ga, out, [](float u, float v) { return -u * v; });
+                else
+                {
+                    Tensor neg = Tensor::empty_like(ga);
+                    backend::kernels(g.device()).unary(backend::UnaryOp::mul_scalar, ga, neg, -1.0f, 0.0f);
+                    gb = detail::binary_values("mul", backend::BinaryOp::mul, neg, out, [](float u, float v) { return u * v; });
+                }
                 return std::vector<Tensor>{detail::sum_to(ga, a.shape()), detail::sum_to(gb, b.shape())};
             });
         }
 
         inline Tensor maximum(const Tensor &a, const Tensor &b)
         {
-            Tensor out = detail::binary_map(a, b, [](float x, float y) { return x >= y ? x : y; });
+            Tensor out = detail::binary_values("maximum", backend::BinaryOp::maximum, a, b, [](float x, float y) { return x >= y ? x : y; });
             return autograd::record(out, "maximum", {a, b}, [a = a.detach(), b = b.detach()](const Tensor &g) {
-                Tensor mask = detail::binary_map(a, b, [](float x, float y) { return x >= y ? 1.0f : 0.0f; });
-                Tensor ga = detail::binary_map(g, mask, [](float u, float m) { return u * m; });
-                Tensor gb = detail::binary_map(g, mask, [](float u, float m) { return u * (1.0f - m); });
+                Tensor mask = detail::binary_values("maximum", backend::BinaryOp::greater_equal, a, b, [](float x, float y) { return x >= y ? 1.0f : 0.0f; });
+                Tensor ga = detail::binary_values("mul", backend::BinaryOp::mul, g, mask, [](float u, float m) { return u * m; });
+                Tensor gb = detail::binary_values("mul_complement", backend::BinaryOp::mul_complement, g, mask, [](float u, float m) { return u * (1.0f - m); });
                 return std::vector<Tensor>{detail::sum_to(ga, a.shape()), detail::sum_to(gb, b.shape())};
             });
         }
 
         inline Tensor minimum(const Tensor &a, const Tensor &b)
         {
-            Tensor out = detail::binary_map(a, b, [](float x, float y) { return x <= y ? x : y; });
+            Tensor out = detail::binary_values("minimum", backend::BinaryOp::minimum, a, b, [](float x, float y) { return x <= y ? x : y; });
             return autograd::record(out, "minimum", {a, b}, [a = a.detach(), b = b.detach()](const Tensor &g) {
-                Tensor mask = detail::binary_map(a, b, [](float x, float y) { return x <= y ? 1.0f : 0.0f; });
-                Tensor ga = detail::binary_map(g, mask, [](float u, float m) { return u * m; });
-                Tensor gb = detail::binary_map(g, mask, [](float u, float m) { return u * (1.0f - m); });
+                Tensor mask = detail::binary_values("minimum", backend::BinaryOp::less_equal, a, b, [](float x, float y) { return x <= y ? 1.0f : 0.0f; });
+                Tensor ga = detail::binary_values("mul", backend::BinaryOp::mul, g, mask, [](float u, float m) { return u * m; });
+                Tensor gb = detail::binary_values("mul_complement", backend::BinaryOp::mul_complement, g, mask, [](float u, float m) { return u * (1.0f - m); });
                 return std::vector<Tensor>{detail::sum_to(ga, a.shape()), detail::sum_to(gb, b.shape())};
             });
         }
@@ -6942,25 +7234,39 @@ namespace nn
             });
         }
 
-        inline Tensor add(const Tensor &a, float s) { return map(a, "add_scalar", [s](float x) { return x + s; }, [](float, float) { return 1.0f; }); }
-        inline Tensor mul(const Tensor &a, float s) { return map(a, "mul_scalar", [s](float x) { return x * s; }, [s](float, float) { return s; }); }
+        template <typename F, typename DF>
+        Tensor map_builtin(const Tensor &x, const char *name, backend::UnaryOp op, float p0, float p1, F f, DF df)
+        {
+            if (x.device().is_cpu())
+                return map(x, name, f, df);
+            Tensor out = Tensor::empty_like(x);
+            backend::kernels(x.device()).unary(op, x, out, p0, p1);
+            return autograd::record(out, name, {x}, [x = x.detach(), y = out.detach(), op, p0, p1](const Tensor &g) {
+                Tensor gx = Tensor::empty_like(x);
+                backend::kernels(x.device()).unary_backward(op, x, y, g, gx, p0, p1);
+                return std::vector<Tensor>{gx};
+            });
+        }
+
+        inline Tensor add(const Tensor &a, float s) { return map_builtin(a, "add_scalar", backend::UnaryOp::add_scalar, s, 0.0f, [s](float x) { return x + s; }, [](float, float) { return 1.0f; }); }
+        inline Tensor mul(const Tensor &a, float s) { return map_builtin(a, "mul_scalar", backend::UnaryOp::mul_scalar, s, 0.0f, [s](float x) { return x * s; }, [s](float, float) { return s; }); }
         inline Tensor neg(const Tensor &a) { return mul(a, -1.0f); }
         inline Tensor pow(const Tensor &a, float e)
         {
-            return map(a, "pow", [e](float x) { return std::pow(x, e); }, [e](float x, float) { return e * std::pow(x, e - 1.0f); });
+            return map_builtin(a, "pow", backend::UnaryOp::pow, e, 0.0f, [e](float x) { return std::pow(x, e); }, [e](float x, float) { return e * std::pow(x, e - 1.0f); });
         }
-        inline Tensor log(const Tensor &a) { return map(a, "log", [](float x) { return std::log(x); }, [](float x, float) { return 1.0f / x; }); }
+        inline Tensor log(const Tensor &a) { return map_builtin(a, "log", backend::UnaryOp::log, 0.0f, 0.0f, [](float x) { return std::log(x); }, [](float x, float) { return 1.0f / x; }); }
         inline Tensor sqrt(const Tensor &a)
         {
-            return map(a, "sqrt", [](float x) { return std::sqrt(x); }, [](float, float y) { return 0.5f / y; });
+            return map_builtin(a, "sqrt", backend::UnaryOp::sqrt, 0.0f, 0.0f, [](float x) { return std::sqrt(x); }, [](float, float y) { return 0.5f / y; });
         }
         inline Tensor reciprocal(const Tensor &a)
         {
-            return map(a, "reciprocal", [](float x) { return 1.0f / x; }, [](float, float y) { return -y * y; });
+            return map_builtin(a, "reciprocal", backend::UnaryOp::reciprocal, 0.0f, 0.0f, [](float x) { return 1.0f / x; }, [](float, float y) { return -y * y; });
         }
         inline Tensor clamp(const Tensor &a, float lower, float upper)
         {
-            return map(a, "clamp", [=](float x) { return std::min(std::max(x, lower), upper); },
+            return map_builtin(a, "clamp", backend::UnaryOp::clamp, lower, upper, [=](float x) { return std::min(std::max(x, lower), upper); },
                        [=](float x, float) { return x > lower && x < upper ? 1.0f : 0.0f; });
         }
 
@@ -6973,6 +7279,19 @@ namespace nn
                 throw std::invalid_argument("Use ops::softmax-style functions for layer activations");
             const auto r = activations::resolve(id, params);
             const Tensor xc = x.contiguous();
+            if (!x.device().is_cpu())
+            {
+                auto &kernels = backend::kernels(x.device());
+                Tensor pc = Tensor::empty({r.params.size()}, x.device());
+                kernels.upload_small(pc, r.params.data());
+                Tensor y = Tensor::empty_like(x);
+                kernels.activation(id, xc, y, pc);
+                return autograd::record(y, activations::info(id).name, {x}, [xc = xc.detach(), y = y.detach(), pc, id](const Tensor &g) {
+                    Tensor gx = Tensor::empty_like(xc);
+                    backend::kernels(xc.device()).activation_backward(id, xc, y, g.contiguous(), gx, pc, {});
+                    return std::vector<Tensor>{gx};
+                });
+            }
             Tensor out = Tensor::empty(x.shape());
             activations::forward(id, xc.data(), out.data(), out.numel(), r.params.data(), r.params.size());
             return autograd::record(out, activations::info(id).name, {x}, [xc = xc.detach(), out = out.detach(), r](const Tensor &g) {
@@ -6991,7 +7310,22 @@ namespace nn
             const auto &meta = activations::info(id);
             if (meta.layer)
                 throw std::invalid_argument("Parametric activation must be a scalar activation");
+            const Device device = detail::common_device("activation", {&x, &params});
             const Tensor pc = params.contiguous();
+            if (!device.is_cpu())
+            {
+                if (pc.numel() < meta.min_params || pc.numel() > meta.max_params ||
+                    (id == activation_id::piecewise_linear && pc.numel() && (pc.numel() < 4 || pc.numel() % 2)))
+                    throw std::invalid_argument("Wrong parameter count for activation");
+                const Tensor xc = x.contiguous();
+                Tensor y = Tensor::empty_like(x);
+                backend::kernels(device).activation(id, xc, y, pc);
+                return autograd::record(y, meta.name, {x, params}, [xc = xc.detach(), y = y.detach(), pc = pc.detach(), id](const Tensor &g) {
+                    Tensor gx = Tensor::empty_like(xc), gp = Tensor::empty_like(pc);
+                    backend::kernels(xc.device()).activation_backward(id, xc, y, g.contiguous(), gx, pc, gp);
+                    return std::vector<Tensor>{gx, gp};
+                });
+            }
             activations::validate(id, pc.data(), pc.numel());
             const Tensor xc = x.contiguous();
             Tensor out = Tensor::empty(x.shape());
@@ -7034,6 +7368,17 @@ namespace nn
         // Step function x > threshold ? 1 : 0, or sign(x) when `sign` is true.
         inline Tensor step(const Tensor &x, float threshold = 0.0f, Surrogate surrogate = Surrogate::none, float k = 5.0f, bool sign = false)
         {
+            if (!x.device().is_cpu())
+            {
+                const Tensor xc = x.contiguous();
+                Tensor y = Tensor::empty_like(x);
+                backend::kernels(x.device()).step(xc, y, threshold, sign);
+                return autograd::record(y, "step", {x}, [xc = xc.detach(), threshold, surrogate, k, sign](const Tensor &g) {
+                    Tensor gx = Tensor::empty_like(xc);
+                    backend::kernels(xc.device()).step_backward(xc, g.contiguous(), gx, threshold, unsigned(surrogate), k, sign);
+                    return std::vector<Tensor>{gx};
+                });
+            }
             Tensor out = detail::unary_map(x, [=](float v) { return sign ? nn::detail::sign_of(v - threshold) : (v > threshold ? 1.0f : 0.0f); });
             return autograd::record(out, "step", {x}, [x = x.detach(), threshold, surrogate, k, sign](const Tensor &g) {
                 const float scale = sign ? 2.0f : 1.0f; // sign spans two units
@@ -7087,6 +7432,14 @@ namespace nn
         // Sum of all elements (a one-element tensor of shape []).
         inline Tensor sum(const Tensor &x)
         {
+            if (!x.device().is_cpu())
+            {
+                Tensor out = Tensor::empty({}, x.device());
+                backend::kernels(x.device()).sum_axis(x.contiguous(), 1, x.numel(), 1, out);
+                return autograd::record(out, "sum", {x}, [shape = x.shape()](const Tensor &g) {
+                    return std::vector<Tensor>{g.expand(shape).contiguous()};
+                });
+            }
             double total = 0.0;
             x.for_each_element([&](float &v) { total += v; });
             Tensor out = Tensor::scalar(static_cast<float>(total));
@@ -7099,7 +7452,16 @@ namespace nn
         inline Tensor sum(const Tensor &x, int axis, bool keepdim = false)
         {
             auto s = detail_reduce::split(x, axis);
-            Tensor out = Tensor::zeros(keepdim ? s.kept : s.squeezed);
+            const Shape &shape = keepdim ? s.kept : s.squeezed;
+            if (!x.device().is_cpu())
+            {
+                Tensor out = Tensor::empty(shape, x.device());
+                backend::kernels(x.device()).sum_axis(s.x, s.outer, s.n, s.inner, out);
+                return autograd::record(out, "sum_axis", {x}, [s](const Tensor &g) {
+                    return std::vector<Tensor>{g.contiguous().reshape(s.kept).expand(s.x.shape()).contiguous()};
+                });
+            }
+            Tensor out = Tensor::zeros(shape);
             const float *p = s.x.data();
             float *o = out.data();
             for (std::size_t a = 0; a < s.outer; ++a)
@@ -7120,7 +7482,18 @@ namespace nn
         inline Tensor max(const Tensor &x, int axis, bool keepdim = false, bool minimum = false)
         {
             auto s = detail_reduce::split(x, axis);
-            Tensor out = Tensor::empty(keepdim ? s.kept : s.squeezed);
+            if (!s.n && s.outer && s.inner)
+                throw std::invalid_argument("max/min: cannot reduce an empty axis");
+            Tensor out = Tensor::empty(keepdim ? s.kept : s.squeezed, x.device());
+            if (!x.device().is_cpu())
+            {
+                auto arg = backend::kernels(x.device()).max_axis(s.x, s.outer, s.n, s.inner, minimum, out);
+                return autograd::record(out, "max_axis", {x}, [s, arg](const Tensor &g) {
+                    Tensor gx = Tensor::zeros_like(s.x);
+                    backend::kernels(g.device()).max_axis_backward(*arg, g.contiguous(), s.n, s.inner, gx);
+                    return std::vector<Tensor>{gx};
+                });
+            }
             std::vector<std::size_t> arg(s.outer * s.inner);
             const float *p = s.x.data();
             for (std::size_t a = 0; a < s.outer; ++a)
@@ -7152,7 +7525,12 @@ namespace nn
         inline std::vector<std::size_t> argmax(const Tensor &x)
         {
             const Tensor c = x.contiguous();
-            const std::size_t n = x.size(-1), rows = x.numel() / n;
+            const std::size_t n = x.size(-1);
+            if (!n)
+                throw std::invalid_argument("argmax: cannot reduce an empty axis");
+            if (!x.device().is_cpu())
+                return backend::kernels(x.device()).argmax_rows(c);
+            const std::size_t rows = x.numel() / n;
             std::vector<std::size_t> out(rows);
             for (std::size_t r = 0; r < rows; ++r)
                 out[r] = std::size_t(std::max_element(c.data() + r * n, c.data() + (r + 1) * n) - (c.data() + r * n));
@@ -7180,7 +7558,17 @@ namespace nn
             inline backend::cpu::MatrixView view(const Tensor &t, std::size_t batch_offset)
             {
                 const std::size_t d = t.dim();
-                return {t.data() + batch_offset, t.strides()[d - 2], t.strides()[d - 1]};
+                auto *p = t.device_ptr();
+                return {batch_offset ? p + batch_offset : p, t.strides()[d - 2], t.strides()[d - 1]};
+            }
+
+            inline void gemm(Device d, std::size_t m, std::size_t n, std::size_t k, backend::cpu::MatrixView a,
+                             backend::cpu::MatrixView b, float *c, std::size_t ldc, float beta = 0.0f)
+            {
+                if (d.is_cpu())
+                    backend::cpu::gemm(m, n, k, a, b, c, ldc, beta);
+                else
+                    backend::kernels(d).gemm(m, n, k, a, b, c, ldc, beta, d);
             }
 
             // C[b] = A[b] * B[b] (+ C[b] when accumulate) for 2-d or 3-d operands.
@@ -7193,7 +7581,7 @@ namespace nn
                 {
                     const std::size_t oa = a.dim() == 3 ? std::size_t(std::ptrdiff_t(i) * a.strides()[0]) : 0;
                     const std::size_t ob = b.dim() == 3 ? std::size_t(std::ptrdiff_t(i) * b.strides()[0]) : 0;
-                    backend::cpu::gemm(m, n, k, view(a, oa), view(b, ob), c.data() + i * m * n, n, accumulate ? 1.0f : 0.0f);
+                    gemm(c.device(), m, n, k, view(a, oa), view(b, ob), c.device_ptr() + i * m * n, n, accumulate ? 1.0f : 0.0f);
                 }
             }
         }
@@ -7203,13 +7591,15 @@ namespace nn
         // into one batch axis (they must match). Transposed views need no copy.
         inline Tensor matmul(const Tensor &a_in, const Tensor &b_in)
         {
+            const Device device = detail::common_device("matmul", {&a_in, &b_in});
             if (a_in.dim() < 2 || b_in.dim() < 2 || a_in.size(-1) != b_in.size(-2))
                 throw std::invalid_argument("matmul: shapes " + detail::shape_string(a_in.shape()) + " and " + detail::shape_string(b_in.shape()) + " do not match");
             // Fold leading axes into one batch axis.
             const auto fold = [](const Tensor &t) {
                 if (t.dim() <= 3)
                     return t;
-                Shape s{t.numel() / (t.size(-2) * t.size(-1)), t.size(-2), t.size(-1)};
+                const std::size_t batch = std::accumulate(t.shape().begin(), t.shape().end() - 2, std::size_t{1}, std::multiplies<std::size_t>());
+                Shape s{batch, t.size(-2), t.size(-1)};
                 return t.contiguous().reshape(s);
             };
             const Tensor a = fold(a_in), b = fold(b_in);
@@ -7222,14 +7612,15 @@ namespace nn
             Tensor out;
             if (a.dim() == 3 && b.dim() == 2 && a.is_contiguous())
             {
-                out = Tensor::empty({a.size(0), m, n});
-                backend::cpu::gemm(a.size(0) * m, n, a.size(-1), {a.data(), std::ptrdiff_t(a.size(-1)), 1},
-                                   detail_matmul::view(b, 0), out.data(), n);
+                out = Tensor::empty({a.size(0), m, n}, device);
+                detail_matmul::gemm(device, a.size(0) * m, n, a.size(-1), {a.device_ptr(), std::ptrdiff_t(a.size(-1)), 1},
+                                    detail_matmul::view(b, 0), out.device_ptr(), n);
             }
             else
             {
-                const std::size_t batch = a.dim() == 3 ? a.size(0) : b.dim() == 3 ? b.size(0) : 0;
-                out = batch ? Tensor::empty({batch, m, n}) : Tensor::empty({m, n});
+                const bool batched = a.dim() == 3 || b.dim() == 3;
+                const std::size_t batch = a.dim() == 3 ? a.size(0) : b.dim() == 3 ? b.size(0) : 1;
+                out = Tensor::empty(batched ? Shape{batch, m, n} : Shape{m, n}, device);
                 detail_matmul::batched(a, b, out, false);
             }
             Shape final_shape = lead_shape;
@@ -7240,12 +7631,12 @@ namespace nn
             return autograd::record(out, "matmul", {a_in, b_in}, [a = a.detach(), b = b.detach(), sa = a_in.shape(), sb = b_in.shape()](const Tensor &g_in) {
                 Tensor g = g_in.contiguous();
                 if (g.dim() > 3)
-                    g = g.reshape({g.numel() / (g.size(-2) * g.size(-1)), g.size(-2), g.size(-1)});
+                    g = g.reshape({a.dim() == 3 ? a.size(0) : b.size(0), g.size(-2), g.size(-1)});
                 std::vector<Tensor> grads(2);
                 // dA = dC * B^T
                 {
                     Shape s = a.shape();
-                    Tensor ga = Tensor::empty(s);
+                    Tensor ga = Tensor::empty(s, a.device());
                     if (a.dim() == 2 && g.dim() == 3)
                     {
                         // A shared across the batch: sum over batch elements.
@@ -7254,7 +7645,7 @@ namespace nn
                         {
                             Tensor gi = g.select(0, i), bi = b.dim() == 3 ? b.select(0, i) : b;
                             Tensor bt = bi.transpose(0, 1);
-                            backend::cpu::gemm(ga.size(0), ga.size(1), gi.size(1), detail_matmul::view(gi, 0), detail_matmul::view(bt, 0), ga.data(), ga.size(1), 1.0f);
+                            detail_matmul::gemm(ga.device(), ga.size(0), ga.size(1), gi.size(1), detail_matmul::view(gi, 0), detail_matmul::view(bt, 0), ga.device_ptr(), ga.size(1), 1.0f);
                         }
                     }
                     else
@@ -7267,14 +7658,14 @@ namespace nn
                 }
                 // dB = A^T * dC
                 {
-                    Tensor gb = Tensor::empty(b.shape());
+                    Tensor gb = Tensor::empty_like(b);
                     if (b.dim() == 2 && g.dim() == 3)
                     {
                         if (a.is_contiguous() && a.dim() == 3)
                         {
                             // One product over the folded batch: [k, b*m] x [b*m, n].
                             const std::size_t rows = a.size(0) * a.size(1), k = a.size(2);
-                            backend::cpu::gemm(k, gb.size(1), rows, {a.data(), 1, std::ptrdiff_t(k)}, {g.data(), std::ptrdiff_t(gb.size(1)), 1}, gb.data(), gb.size(1));
+                            detail_matmul::gemm(gb.device(), k, gb.size(1), rows, {a.device_ptr(), 1, std::ptrdiff_t(k)}, {g.device_ptr(), std::ptrdiff_t(gb.size(1)), 1}, gb.device_ptr(), gb.size(1));
                         }
                         else
                         {
@@ -7283,7 +7674,7 @@ namespace nn
                             {
                                 Tensor ai = a.dim() == 3 ? a.select(0, i) : a, gi = g.select(0, i);
                                 Tensor at = ai.transpose(0, 1);
-                                backend::cpu::gemm(gb.size(0), gb.size(1), gi.size(0), detail_matmul::view(at, 0), detail_matmul::view(gi, 0), gb.data(), gb.size(1), 1.0f);
+                                detail_matmul::gemm(gb.device(), gb.size(0), gb.size(1), gi.size(0), detail_matmul::view(at, 0), detail_matmul::view(gi, 0), gb.device_ptr(), gb.size(1), 1.0f);
                             }
                         }
                     }
@@ -7305,8 +7696,18 @@ namespace nn
             const std::size_t in = weight.size(1), out_features = weight.size(0);
             if (x.size(-1) != in)
                 throw std::invalid_argument("linear: input width " + std::to_string(x.size(-1)) + " != weight in_features " + std::to_string(in));
+            const Device device = detail::common_device("linear", {&x, &weight, &bias});
+            if (!device.is_cpu())
+            {
+                Shape shape = x.shape();
+                shape.back() = out_features;
+                const std::size_t rows = std::accumulate(x.shape().begin(), x.shape().end() - 1, std::size_t{1}, std::multiplies<std::size_t>());
+                Tensor y = matmul(x.reshape({rows, in}), weight.transpose(0, 1)).reshape(shape);
+                return bias.defined() ? add(y, bias) : y;
+            }
             const Tensor xc = x.contiguous(), wc = weight.contiguous();
-            const std::size_t rows = x.numel() / in;
+            const std::size_t rows = in ? x.numel() / in :
+                std::accumulate(x.shape().begin(), x.shape().end() - 1, std::size_t{1}, std::multiplies<std::size_t>());
             Shape shape = x.shape();
             shape.back() = out_features;
             Tensor y = Tensor::empty(shape);
@@ -7324,15 +7725,15 @@ namespace nn
                 const Tensor g = g_in.contiguous();
                 std::vector<Tensor> grads(has_bias ? 3 : 2);
                 Tensor gx = Tensor::empty(xc.shape());
-                backend::cpu::gemm(rows, in, out_features, {g.data(), std::ptrdiff_t(out_features), 1}, {wc.data(), std::ptrdiff_t(in), 1}, gx.data(), in);
+                backend::cpu::gemm(rows, in, out_features, {g.device_ptr(), std::ptrdiff_t(out_features), 1}, {wc.data(), std::ptrdiff_t(in), 1}, gx.data(), in);
                 Tensor gw = Tensor::empty(wc.shape());
-                backend::cpu::gemm(out_features, in, rows, {g.data(), 1, std::ptrdiff_t(out_features)}, {xc.data(), std::ptrdiff_t(in), 1}, gw.data(), in);
+                backend::cpu::gemm(out_features, in, rows, {g.device_ptr(), 1, std::ptrdiff_t(out_features)}, {xc.data(), std::ptrdiff_t(in), 1}, gw.data(), in);
                 grads[0] = gx, grads[1] = gw;
                 if (has_bias)
                 {
                     Tensor gb = Tensor::zeros({out_features});
                     for (std::size_t r = 0; r < rows; ++r)
-                        backend::cpu::axpy(1.0f, g.data() + r * out_features, gb.data(), out_features);
+                        backend::cpu::axpy(1.0f, g.device_ptr() + r * out_features, gb.device_ptr(), out_features);
                     grads[2] = gb;
                 }
                 return grads;
@@ -7346,8 +7747,17 @@ namespace nn
             if (!activations::info(id).layer)
                 throw std::invalid_argument("layer_activation requires a layer activation ID");
             const Tensor xc = x.contiguous();
-            const std::size_t n = x.size(-1), rows = x.numel() / n;
-            Tensor out = Tensor::empty(x.shape());
+            const std::size_t n = x.size(-1), rows = n ? x.numel() / n : 0;
+            Tensor out = Tensor::empty_like(x);
+            if (!x.device().is_cpu())
+            {
+                backend::kernels(x.device()).layer_activation(id, xc, out);
+                return autograd::record(out, activations::info(id).name, {x}, [out = out.detach(), id](const Tensor &g) {
+                    Tensor gx = g.contiguous().clone();
+                    backend::kernels(g.device()).layer_activation_backward(id, out, gx);
+                    return std::vector<Tensor>{gx};
+                });
+            }
             for (std::size_t r = 0; r < rows; ++r)
                 activations::layer_forward(id, xc.data() + r * n, out.data() + r * n, n);
             return autograd::record(out, activations::info(id).name, {x}, [out = out.detach(), id, n, rows](const Tensor &g) {
@@ -7374,19 +7784,21 @@ namespace nn
             shape[axis] = 0;
             for (const auto &p : parts)
             {
-                Shape s = p.shape();
-                if (s.size() != shape.size())
+                detail::common_device("concat", {&parts[0], &p});
+                const Shape &shape_part = p.shape();
+                if (shape_part.size() != shape.size())
                     throw std::invalid_argument("concat: rank mismatch");
-                shape[axis] += s[axis];
+                for (std::size_t i = 0; i < shape.size(); ++i)
+                    if (i != axis && shape_part[i] != shape[i])
+                        throw std::invalid_argument("concat: shapes differ outside the concatenation axis");
+                shape[axis] += shape_part[axis];
             }
-            Tensor out = Tensor::empty(shape);
+            Tensor out = Tensor::empty(shape, parts[0].device());
             std::size_t at = 0;
             for (const auto &p : parts)
             {
                 Tensor dst = out.slice(int(axis), at, at + p.size(int(axis)));
-                const Tensor src = p.contiguous();
-                const float *q = src.data();
-                dst.for_each_element([&](float &v) { v = *q++; });
+                dst.copy_from(p);
                 at += p.size(int(axis));
             }
             std::vector<std::size_t> sizes;
@@ -7417,9 +7829,23 @@ namespace nn
         inline Tensor index_select(const Tensor &x, const std::vector<std::size_t> &indices)
         {
             const Tensor xc = x.contiguous();
-            const std::size_t row = xc.numel() / x.size(0);
+            const std::size_t source_rows = x.size(0);
+            const std::size_t row = std::accumulate(x.shape().begin() + 1, x.shape().end(), std::size_t{1}, std::multiplies<std::size_t>());
             Shape shape = x.shape();
             shape[0] = indices.size();
+            if (!x.device().is_cpu())
+            {
+                for (auto index : indices)
+                    if (index >= source_rows)
+                        throw std::out_of_range("index_select: index out of range");
+                Tensor out = Tensor::empty(shape, x.device());
+                backend::kernels(x.device()).gather_rows(xc, indices, row, out);
+                return autograd::record(out, "index_select", {x}, [indices, row, shape = x.shape()](const Tensor &g) {
+                    Tensor gx = Tensor::empty(shape, g.device());
+                    backend::kernels(g.device()).scatter_add_rows(gx, indices, row, g.contiguous());
+                    return std::vector<Tensor>{gx};
+                });
+            }
             Tensor out = Tensor::empty(shape);
             for (std::size_t i = 0; i < indices.size(); ++i)
             {
@@ -7447,17 +7873,25 @@ namespace nn
         // where(mask != 0, a, b) with broadcasting; mask is a constant (no gradient).
         inline Tensor where(const Tensor &mask, const Tensor &a, const Tensor &b)
         {
+            const Device d = detail::common_device("where", {&mask, &a, &b});
             const Tensor picked_a = mul(a, mask.detach());
-            const Tensor inverse = detail::unary_map(mask, [](float m) { return m != 0.0f ? 0.0f : 1.0f; });
+            Tensor inverse;
+            if (d.is_cpu())
+                inverse = detail::unary_map(mask, [](float m) { return m != 0.0f ? 0.0f : 1.0f; });
+            else
+            {
+                inverse = Tensor::empty_like(mask);
+                backend::kernels(d).unary(backend::UnaryOp::zero_mask, mask, inverse, 0.0f, 0.0f);
+            }
             return add(picked_a, mul(b, inverse));
         }
 
         // Replaces elements where mask != 0 with `value` (for example -infinity for attention masks).
         inline Tensor masked_fill(const Tensor &x, const Tensor &mask, float value)
         {
-            Tensor out = detail::binary_map(x, mask, [value](float v, float m) { return m != 0.0f ? value : v; });
+            Tensor out = detail::masked_values(x, mask, value);
             return autograd::record(out, "masked_fill", {x}, [mask = mask.detach(), shape = x.shape()](const Tensor &g) {
-                Tensor kept = detail::binary_map(g, mask, [](float v, float m) { return m != 0.0f ? 0.0f : v; });
+                Tensor kept = detail::masked_values(g, mask, 0.0f);
                 return std::vector<Tensor>{detail::sum_to(kept, shape)};
             });
         }
@@ -7472,7 +7906,12 @@ namespace nn
                 throw std::invalid_argument("dropout probability must be in [0, 1)");
             if (!training || p == 0.0f)
                 return x;
-            Tensor mask = Tensor::empty(x.shape());
+            Tensor mask = Tensor::empty_like(x);
+            if (!x.device().is_cpu())
+            {
+                backend::kernels(x.device()).dropout_mask(mask, p, rng);
+                return mul(x, mask);
+            }
             std::bernoulli_distribution drop(p);
             const float keep = 1.0f / (1.0f - p);
             for (std::size_t i = 0, n = mask.numel(); i < n; ++i)
@@ -7482,12 +7921,48 @@ namespace nn
 
         // ---- Normalization -----------------------------------------------------------------
 
+        namespace detail_norm
+        {
+            inline Tensor device_norm(const Tensor &x, const Tensor &gamma, const Tensor &beta, float eps, bool rms)
+            {
+                const auto d = x.device();
+                const auto width = x.size(-1);
+                const Tensor gc = gamma.defined() ? gamma.contiguous() : Tensor();
+                const Tensor bc = beta.defined() ? beta.contiguous() : Tensor();
+                if ((gc.defined() && gc.numel() != width) || (bc.defined() && bc.numel() != width))
+                    throw std::invalid_argument("Normalization affine shape does not match the last axis");
+                Tensor y = Tensor::empty_like(x), normalized = Tensor::empty_like(x);
+                Tensor rstd = Tensor::empty({width ? x.numel() / width : 0}, d);
+                const Tensor xc = x.contiguous().detach();
+                backend::kernels(d).normalize(xc, gc, bc, eps, rms, y, normalized, rstd);
+                std::vector<Tensor> inputs{x};
+                if (gamma.defined())
+                    inputs.push_back(gamma);
+                if (beta.defined())
+                    inputs.push_back(beta);
+                return autograd::record(y, rms ? "rms_norm" : "layer_norm", inputs, [xc, normalized, rstd, gc, bc, rms](const Tensor &g) {
+                    Tensor gx = Tensor::empty_like(g);
+                    Tensor gg = gc.defined() ? Tensor::empty_like(gc) : Tensor();
+                    Tensor gb = bc.defined() ? Tensor::empty_like(bc) : Tensor();
+                    backend::kernels(g.device()).normalize_backward(xc, normalized, rstd, gc, g.contiguous(), rms, gx, gg, gb);
+                    std::vector<Tensor> grads{gx};
+                    if (gg.defined())
+                        grads.push_back(gg);
+                    if (gb.defined())
+                        grads.push_back(gb);
+                    return grads;
+                });
+            }
+        }
+
         // Layer normalization over the last axis: (x - mean) / sqrt(var + eps) * gamma + beta.
         // gamma and beta (shape [last]) are optional.
         inline Tensor layer_norm(const Tensor &x, const Tensor &gamma = {}, const Tensor &beta = {}, float eps = 1e-5f)
         {
+            if (!detail::common_device("layer_norm", {&x, &gamma, &beta}).is_cpu())
+                return detail_norm::device_norm(x, gamma, beta, eps, false);
             const Tensor xc = x.contiguous();
-            const std::size_t n = x.size(-1), rows = x.numel() / n;
+            const std::size_t n = x.size(-1), rows = n ? x.numel() / n : 0;
             Tensor xhat = Tensor::empty(x.shape()), out = Tensor::empty(x.shape());
             std::vector<float> inv_std(rows);
             const Tensor gc = gamma.defined() ? gamma.contiguous() : Tensor(), bc = beta.defined() ? beta.contiguous() : Tensor();
@@ -7544,8 +8019,10 @@ namespace nn
         // RMS normalization over the last axis: x / sqrt(mean(x^2) + eps) * gamma.
         inline Tensor rms_norm(const Tensor &x, const Tensor &gamma = {}, float eps = 1e-6f)
         {
+            if (!detail::common_device("rms_norm", {&x, &gamma}).is_cpu())
+                return detail_norm::device_norm(x, gamma, {}, eps, true);
             const Tensor xc = x.contiguous();
-            const std::size_t n = x.size(-1), rows = x.numel() / n;
+            const std::size_t n = x.size(-1), rows = n ? x.numel() / n : 0;
             Tensor out = Tensor::empty(x.shape());
             std::vector<float> inv_rms(rows);
             const Tensor gc = gamma.defined() ? gamma.contiguous() : Tensor();
@@ -7594,10 +8071,12 @@ namespace nn
         // normalization is groups == C; layer normalization over channels is groups == 1.
         inline Tensor group_norm(const Tensor &x, std::size_t groups, const Tensor &gamma = {}, const Tensor &beta = {}, float eps = 1e-5f)
         {
+            detail::common_device("group_norm", {&x, &gamma, &beta});
             const std::size_t n = x.size(0), c = x.size(1);
             if (groups == 0 || c % groups)
                 throw std::invalid_argument("group_norm: channels must divide into groups");
-            const std::size_t per_group = x.numel() / (n * groups);
+            const auto spatial = std::accumulate(x.shape().begin() + 2, x.shape().end(), std::size_t{1}, std::multiplies<std::size_t>());
+            const std::size_t per_group = (c / groups) * spatial;
             Tensor y = layer_norm(x.contiguous().reshape({n, groups, per_group}), {}, {}, eps).reshape(x.shape());
             Shape affine(x.dim(), 1);
             affine[1] = c;
@@ -7614,6 +8093,7 @@ namespace nn
         inline Tensor batch_norm(const Tensor &x, Tensor running_mean, Tensor running_var, const Tensor &gamma, const Tensor &beta,
                                  bool training, float momentum = 0.1f, float eps = 1e-5f)
         {
+            const Device d = detail::common_device("batch_norm", {&x, &running_mean, &running_var, &gamma, &beta});
             const std::size_t c = x.size(1);
             Shape affine(x.dim(), 1);
             affine[1] = c;
@@ -7626,7 +8106,10 @@ namespace nn
             Tensor y;
             if (training)
             {
-                const Tensor flat = x.permute(order).contiguous().reshape({x.numel() / c, c});
+                std::size_t rows = x.size(0);
+                for (std::size_t axis = 2; axis < x.dim(); ++axis)
+                    rows *= x.shape()[axis];
+                const Tensor flat = x.permute(order).contiguous().reshape({rows, c});
                 const Tensor mu = mean(flat, 0, true);
                 const Tensor centered = sub(flat, mu);
                 const Tensor variance = mean(square(centered), 0, true);
@@ -7642,18 +8125,31 @@ namespace nn
                 if (running_mean.defined() && running_var.defined())
                 {
                     const float unbias = flat.size(0) > 1 ? float(flat.size(0)) / float(flat.size(0) - 1) : 1.0f;
-                    for (std::size_t i = 0; i < c; ++i)
+                    if (d.is_cpu())
+                        for (std::size_t i = 0; i < c; ++i)
+                        {
+                            running_mean.data()[i] = (1 - momentum) * running_mean.data()[i] + momentum * mu.data()[i];
+                            running_var.data()[i] = (1 - momentum) * running_var.data()[i] + momentum * variance.data()[i] * unbias;
+                        }
+                    else
                     {
-                        running_mean.data()[i] = (1 - momentum) * running_mean.data()[i] + momentum * mu.data()[i];
-                        running_var.data()[i] = (1 - momentum) * running_var.data()[i] + momentum * variance.data()[i] * unbias;
+                        autograd::NoGradGuard guard;
+                        running_mean.copy_from(add(mul(running_mean, 1 - momentum), mul(mu, momentum)));
+                        running_var.copy_from(add(mul(running_var, 1 - momentum), mul(variance, momentum * unbias)));
                     }
                 }
             }
             else
             {
-                Tensor inv = Tensor::empty({c});
-                for (std::size_t i = 0; i < c; ++i)
-                    inv.data()[i] = 1.0f / std::sqrt(running_var.data()[i] + eps);
+                Tensor inv;
+                if (d.is_cpu())
+                {
+                    inv = Tensor::empty({c});
+                    for (std::size_t i = 0; i < c; ++i)
+                        inv.data()[i] = 1.0f / std::sqrt(running_var.data()[i] + eps);
+                }
+                else
+                    inv = reciprocal(sqrt(add(running_var.detach(), eps)));
                 y = mul(sub(x, running_mean.detach().reshape(affine)), inv.reshape(affine));
             }
             if (gamma.defined())
@@ -7676,8 +8172,29 @@ namespace nn
         // (length rows) holds the iteration state between calls and is updated in place.
         inline Tensor spectral_norm(const Tensor &w, Tensor u, std::size_t iterations = 1)
         {
-            const std::size_t rows = w.size(0), cols = w.numel() / rows;
+            const Device d = detail::common_device("spectral_norm", {&w, &u});
+            const std::size_t rows = w.size(0);
+            if (!rows)
+                return w;
+            const std::size_t cols = w.numel() / rows;
             const Tensor wc = w.contiguous().detach();
+            if (!d.is_cpu())
+            {
+                const Tensor matrix = wc.reshape({rows, cols});
+                Tensor v;
+                {
+                    autograd::NoGradGuard guard;
+                    const auto unit = [](const Tensor &x) {
+                        return div(x, sqrt(maximum(sum(square(x)), Tensor::full({}, 1e-30f, x.device()))));
+                    };
+                    for (std::size_t i = 0; i < std::max<std::size_t>(iterations, 1); ++i)
+                    {
+                        v = unit(matmul(u.reshape({1, rows}), matrix)).reshape({cols, 1});
+                        u.copy_from(unit(matmul(matrix, v)));
+                    }
+                }
+                return div(w, matmul(matmul(u.detach().reshape({1, rows}), w.reshape({rows, cols})), v).reshape({1}));
+            }
             std::vector<float> v(cols);
             for (std::size_t it = 0; it < std::max<std::size_t>(iterations, 1); ++it)
             {
@@ -7702,6 +8219,8 @@ namespace nn
         {
             inline std::size_t out_size(std::size_t in, std::size_t k, const Conv2dOptions &o)
             {
+                if (!k || !o.stride || !o.dilation)
+                    throw std::invalid_argument("conv/pool: kernel, stride and dilation must be positive");
                 const std::size_t span = o.dilation * (k - 1) + 1;
                 if (in + 2 * o.padding < span)
                     throw std::invalid_argument("conv/pool: kernel larger than the padded input");
@@ -7760,6 +8279,7 @@ namespace nn
         // Implemented as im2col followed by one matrix product per image.
         inline Tensor conv2d(const Tensor &x, const Tensor &weight, const Tensor &bias = {}, Conv2dOptions o = {})
         {
+            const Device d = detail::common_device("conv2d", {&x, &weight, &bias});
             if (x.dim() != 4 || weight.dim() != 4 || x.size(1) != weight.size(1))
                 throw std::invalid_argument("conv2d: expected x [N,C,H,W] and weight [O,C,KH,KW] with matching C");
             const std::size_t n = x.size(0), c = x.size(1), h = x.size(2), w = x.size(3);
@@ -7767,6 +8287,23 @@ namespace nn
             const std::size_t oh = detail_conv::out_size(h, kh, o), ow = detail_conv::out_size(w, kw, o);
             const std::size_t k = c * kh * kw, positions = oh * ow;
             const Tensor xc = x.contiguous(), wc = weight.contiguous();
+            if (!d.is_cpu())
+            {
+                const backend::ConvGeometry geometry{c, h, w, kh, kw, oh, ow, o.stride, o.padding, o.dilation};
+                Tensor columns = Tensor::empty({n, k, positions}, d);
+                for (std::size_t image = 0; image < n; ++image)
+                    backend::kernels(d).im2col(xc.select(0, image).device_ptr(), geometry, columns.select(0, image).device_ptr(), d);
+                const Tensor unfolded = autograd::record(columns, "im2col", {x}, [geometry, shape = x.shape(), n](const Tensor &g) {
+                    const Tensor gc = g.contiguous();
+                    Tensor gx = Tensor::empty(shape, g.device());
+                    for (std::size_t image = 0; image < n; ++image)
+                        backend::kernels(g.device()).col2im(gc.select(0, image).device_ptr(), geometry,
+                                                          gx.select(0, image).device_ptr(), g.device());
+                    return std::vector<Tensor>{gx};
+                });
+                Tensor y = matmul(wc.reshape({oc, k}), unfolded).reshape({n, oc, oh, ow});
+                return bias.defined() ? add(y, bias.reshape({1, oc, 1, 1})) : y;
+            }
             Tensor out = Tensor::empty({n, oc, oh, ow});
             runtime::parallel_for(n, 1, [&](std::size_t b0, std::size_t b1) {
                 std::vector<float> cols(k * positions);
@@ -7819,7 +8356,18 @@ namespace nn
             const std::size_t n = x.size(0), c = x.size(1), h = x.size(2), w = x.size(3);
             const std::size_t oh = detail_conv::out_size(h, kernel, o), ow = detail_conv::out_size(w, kernel, o);
             const Tensor xc = x.contiguous();
-            Tensor out = Tensor::empty({n, c, oh, ow});
+            Tensor out = Tensor::empty({n, c, oh, ow}, x.device());
+            if (!x.device().is_cpu())
+            {
+                const backend::ConvGeometry geometry{c, h, w, kernel, kernel, oh, ow, o.stride, padding, 1};
+                auto indices = backend::kernels(x.device()).pool(xc, geometry, average, out);
+                return autograd::record(out, average ? "avg_pool2d" : "max_pool2d", {x},
+                                        [indices, average, geometry, shape = x.shape()](const Tensor &g) {
+                    Tensor gx = Tensor::empty(shape, g.device());
+                    backend::kernels(g.device()).pool_backward(g.contiguous(), geometry, average, *indices, gx);
+                    return std::vector<Tensor>{gx};
+                });
+            }
             std::vector<std::size_t> arg(average ? 0 : out.numel());
             for (std::size_t plane = 0; plane < n * c; ++plane)
                 for (std::size_t y = 0; y < oh; ++y)
@@ -7827,7 +8375,7 @@ namespace nn
                     {
                         float best = -std::numeric_limits<float>::infinity();
                         double total = 0.0;
-                        std::size_t best_at = 0, count = 0;
+                        std::size_t best_at = std::numeric_limits<std::size_t>::max(), count = 0;
                         for (std::size_t i = 0; i < kernel; ++i)
                             for (std::size_t j = 0; j < kernel; ++j)
                             {
@@ -7838,7 +8386,7 @@ namespace nn
                                 const std::size_t at = (plane * h + std::size_t(iy)) * w + std::size_t(ix);
                                 const float v = xc.data()[at];
                                 total += v, ++count;
-                                if (v > best)
+                                if (v > best || (best_at == std::numeric_limits<std::size_t>::max() && v == best))
                                     best = v, best_at = at;
                             }
                         const std::size_t o_at = (plane * oh + y) * ow + xo;
@@ -7857,7 +8405,8 @@ namespace nn
                             const std::size_t o_at = (plane * oh + y) * ow + xo;
                             if (!average)
                             {
-                                gx.data()[arg[o_at]] += g.data()[o_at];
+                                if (arg[o_at] != std::numeric_limits<std::size_t>::max())
+                                    gx.data()[arg[o_at]] += g.data()[o_at];
                                 continue;
                             }
                             std::size_t count = 0;
@@ -7899,9 +8448,19 @@ namespace nn
         // at `start` (the number of cached tokens during generation).
         inline Tensor rope(const Tensor &x, std::size_t start = 0, float base = 10000.0f)
         {
-            const std::size_t d = x.size(-1), t = x.size(-2), rows = x.numel() / (t * d);
+            const std::size_t d = x.size(-1), t = x.size(-2), rows = t && d ? x.numel() / (t * d) : 0;
             if (d % 2)
                 throw std::invalid_argument("rope: the last axis must be even");
+            if (!x.device().is_cpu())
+            {
+                Tensor out = Tensor::empty_like(x);
+                backend::kernels(x.device()).rope(x.contiguous(), start, base, false, out);
+                return autograd::record(out, "rope", {x}, [start, base](const Tensor &g) {
+                    Tensor gx = Tensor::empty_like(g);
+                    backend::kernels(g.device()).rope(g.contiguous(), start, base, true, gx);
+                    return std::vector<Tensor>{gx};
+                });
+            }
             std::vector<float> cos_table(t * d / 2), sin_table(t * d / 2);
             for (std::size_t p = 0; p < t; ++p)
                 for (std::size_t i = 0; i < d / 2; ++i)
@@ -7940,6 +8499,7 @@ namespace nn
         // broadcastable to [B, H, Tq, Tk]) is added to the scores.
         inline Tensor attention(const Tensor &q, const Tensor &k, const Tensor &v, bool causal, const Tensor &mask = {})
         {
+            const Device device = detail::common_device("attention", {&q, &k, &v, &mask});
             const std::size_t b = q.size(0), h = q.size(1), tq = q.size(2), d = q.size(3);
             const std::size_t hkv = k.size(1), tk = k.size(2);
             if (h % hkv)
@@ -7955,10 +8515,22 @@ namespace nn
             Tensor scores = mul(matmul(q, kk.transpose(-2, -1)), 1.0f / std::sqrt(float(d)));
             if (causal)
             {
-                Tensor future = Tensor::zeros({tq, tk});
-                for (std::size_t i = 0; i < tq; ++i)
-                    for (std::size_t j = tk - tq + i + 1; j < tk; ++j)
-                        future.at({i, j}) = 1.0f;
+                Tensor future;
+                if (device.is_cpu())
+                {
+                    future = Tensor::zeros({tq, tk});
+                    for (std::size_t i = 0; i < tq; ++i)
+                    {
+                        const std::size_t start = tk + i + 1 >= tq ? tk + i + 1 - tq : 0;
+                        for (std::size_t j = start; j < tk; ++j)
+                            future.at({i, j}) = 1.0f;
+                    }
+                }
+                else
+                {
+                    future = Tensor::empty({tq, tk}, device);
+                    backend::kernels(device).fill_causal_mask(future);
+                }
                 scores = masked_fill(scores, future, -std::numeric_limits<float>::infinity());
             }
             if (mask.defined())
@@ -7972,10 +8544,19 @@ namespace nn
         // `target` (same shape) and returns the mean over rows.
         inline Tensor loss(losses::Kind kind, const Tensor &prediction, const Tensor &target, float param = 0.0f)
         {
+            const Device device = detail::common_device("loss", {&prediction, &target});
             if (prediction.shape() != target.shape())
                 throw std::invalid_argument("loss: prediction and target shapes differ");
             const Tensor p = prediction.contiguous(), t = target.contiguous();
-            const std::size_t n = prediction.dim() ? prediction.size(-1) : 1, rows = prediction.numel() / n;
+            const std::size_t n = prediction.dim() ? prediction.size(-1) : 1, rows = n ? prediction.numel() / n : 0;
+            if (!device.is_cpu())
+            {
+                Tensor out = Tensor::empty({}, device), grad;
+                if (autograd::needs_grad({&prediction}))
+                    grad = Tensor::empty_like(prediction);
+                backend::kernels(device).loss(kind, param, p, t, n, out, grad);
+                return autograd::record(out, "loss", {prediction}, [grad](const Tensor &g) { return std::vector<Tensor>{mul(grad, g)}; });
+            }
             Tensor grad = Tensor::empty(prediction.shape());
             double total = 0.0;
             for (std::size_t r = 0; r < rows; ++r)
@@ -8005,9 +8586,23 @@ namespace nn
                                     std::size_t ignore_index = std::numeric_limits<std::size_t>::max())
         {
             const Tensor z = logits.contiguous();
-            const std::size_t n = logits.size(-1), rows = logits.numel() / n;
+            const std::size_t n = logits.size(-1);
+            if (!n)
+                throw std::invalid_argument("cross_entropy: expected at least one class");
+            const std::size_t rows = logits.numel() / n;
             if (targets.size() != rows)
                 throw std::invalid_argument("cross_entropy: one target per row required");
+            if (!logits.device().is_cpu())
+            {
+                for (auto target : targets)
+                    if (target != ignore_index && target >= n)
+                        throw std::out_of_range("cross_entropy: target class out of range");
+                Tensor out = Tensor::empty({}, logits.device()), grad;
+                if (autograd::needs_grad({&logits}))
+                    grad = Tensor::empty_like(logits);
+                backend::kernels(logits.device()).class_loss(z, targets, label_smoothing, ignore_index, false, out, grad);
+                return autograd::record(out, "cross_entropy", {logits}, [grad](const Tensor &g) { return std::vector<Tensor>{mul(grad, g)}; });
+            }
             Tensor grad = Tensor::zeros(logits.shape());
             double total = 0.0;
             std::size_t counted = 0;
@@ -8045,9 +8640,23 @@ namespace nn
         // Negative log-likelihood of log-probabilities with integer targets (mean over rows).
         inline Tensor nll_loss(const Tensor &log_probs, const std::vector<std::size_t> &targets)
         {
-            const std::size_t n = log_probs.size(-1), rows = log_probs.numel() / n;
+            const std::size_t n = log_probs.size(-1);
+            if (!n)
+                throw std::invalid_argument("nll_loss: expected at least one class");
+            const std::size_t rows = log_probs.numel() / n;
             if (targets.size() != rows)
                 throw std::invalid_argument("nll_loss: one target per row required");
+            for (auto target : targets)
+                if (target >= n)
+                    throw std::out_of_range("nll_loss: target class out of range");
+            if (!log_probs.device().is_cpu())
+            {
+                Tensor out = Tensor::empty({}, log_probs.device()), grad;
+                if (autograd::needs_grad({&log_probs}))
+                    grad = Tensor::empty_like(log_probs);
+                backend::kernels(log_probs.device()).class_loss(log_probs.contiguous(), targets, 0.0f, 0, true, out, grad);
+                return autograd::record(out, "nll_loss", {log_probs}, [grad](const Tensor &g) { return std::vector<Tensor>{mul(grad, g)}; });
+            }
             Tensor onehot = Tensor::zeros(log_probs.shape());
             for (std::size_t r = 0; r < rows; ++r)
                 onehot.data()[r * n + targets.at(r)] = 1.0f;
@@ -8205,6 +8814,32 @@ namespace nn
 
     public:
         static void seed(std::uint32_t value) { rng().seed(value); }
+
+        Device device() const
+        {
+            const auto owned = parameters();
+            return owned.empty() ? Device::cpu() : owned.front().value.device();
+        }
+
+        void to(Device destination)
+        {
+            autograd::NoGradGuard guard;
+            auto entries = state();
+            std::vector<std::pair<Tensor, Tensor>> moves;
+            moves.reserve(entries.size());
+            for (auto &p : entries)
+                if (p.value.device() != destination)
+                    moves.emplace_back(p.value, p.value.to(destination));
+            for (auto &entry : moves)
+            {
+                auto &dst = entry.first.impl();
+                auto &src = entry.second.impl();
+                dst.storage = std::move(src.storage);
+                dst.strides.swap(src.strides);
+                dst.offset = 0;
+                dst.grad.reset();
+            }
+        }
 
     private:
         void collect(const std::string &prefix, std::vector<Parameter> &out, std::vector<const void *> &seen, bool with_buffers) const
@@ -8403,7 +9038,13 @@ namespace nn
         class Flatten : public Module
         {
         public:
-            Tensor forward(const Tensor &x) override { return x.reshape({x.size(0), x.numel() / x.size(0)}); }
+            Tensor forward(const Tensor &x) override
+            {
+                const auto batch = x.size(0);
+                const auto width = batch ? x.numel() / batch : std::accumulate(x.shape().begin() + 1, x.shape().end(),
+                                                                              std::size_t{1}, std::multiplies<std::size_t>());
+                return x.reshape({batch, width});
+            }
         };
 
         // Token embedding table [vocabulary, dim]. Call lookup() with token IDs.
@@ -8496,9 +9137,9 @@ namespace nn
                 const std::size_t b = x.size(0), t = x.size(1), h = m_hidden;
                 if (state.empty())
                 {
-                    state.push_back(Tensor::zeros({b, h}));
+                    state.push_back(Tensor::zeros({b, h}, x.device()));
                     if (m_cell == Cell::lstm)
-                        state.push_back(Tensor::zeros({b, h}));
+                        state.push_back(Tensor::zeros({b, h}, x.device()));
                 }
                 // Input projections for all steps at once (one large matrix product).
                 const Tensor projected = ops::linear(x, *m_wx, *m_bx); // [B, T, gates*H]
@@ -8659,7 +9300,7 @@ namespace nn
                 // Top-k selection per token (a discrete choice: no gradient through the indices).
                 Tensor mask = Tensor::zeros({tokens, count});
                 {
-                    const Tensor l = logits.contiguous();
+                    const Tensor l = logits.device().is_cpu() ? logits.contiguous() : logits.to(Device::cpu()).detach();
                     std::vector<std::size_t> order(count);
                     for (std::size_t t = 0; t < tokens; ++t)
                     {
@@ -8670,8 +9311,14 @@ namespace nn
                             mask.data()[t * count + order[j]] = 1.0f;
                     }
                 }
-                const Tensor weights = ops::softmax(ops::masked_fill(logits, mask, -std::numeric_limits<float>::infinity()));
-                Tensor out = Tensor::zeros({tokens, dim});
+                Tensor active = mask;
+                if (!x.device().is_cpu())
+                {
+                    active = Tensor::empty_like(logits);
+                    backend::kernels(x.device()).upload_small(active, mask.data());
+                }
+                const Tensor weights = ops::softmax(ops::masked_fill(logits, active, -std::numeric_limits<float>::infinity()));
+                Tensor out = Tensor::zeros({tokens, dim}, x.device());
                 for (std::size_t e = 0; e < count; ++e)
                 {
                     std::vector<std::size_t> chosen;
@@ -8695,6 +9342,14 @@ namespace nn
             {
                 const std::size_t dim = y.size(1);
                 const Tensor yc = y.contiguous();
+                if (!y.device().is_cpu())
+                {
+                    Tensor out = Tensor::empty({count, dim}, y.device());
+                    backend::kernels(y.device()).scatter_add_rows(out, rows, dim, yc);
+                    return autograd::record(out, "scatter_rows", {y}, [rows](const Tensor &g) {
+                        return std::vector<Tensor>{ops::index_select(g, rows)};
+                    });
+                }
                 Tensor out = Tensor::zeros({count, dim});
                 for (std::size_t i = 0; i < rows.size(); ++i)
                     std::copy(yc.data() + i * dim, yc.data() + (i + 1) * dim, out.data() + rows[i] * dim);
@@ -8914,8 +9569,17 @@ namespace nn
             const std::size_t v = model.options().vocabulary;
             for (std::size_t i = 0; i < new_tokens; ++i)
             {
-                const Tensor last = z.contiguous();
-                const std::size_t token = sample(last.data() + (last.numel() - v), v, options, rng);
+                std::size_t token;
+                if (z.device().is_cpu())
+                {
+                    const Tensor last = z.contiguous();
+                    token = sample(last.data() + (last.numel() - v), v, options, rng);
+                }
+                else
+                {
+                    const auto last = z.select(1, z.size(1) - 1).to_vector();
+                    token = sample(last.data(), v, options, rng);
+                }
                 prompt.push_back(token);
                 if (i + 1 < new_tokens)
                     z = model.logits({token}, 1, &cache);
@@ -8975,6 +9639,7 @@ namespace nn
             void add_group(Group group)
             {
                 m_states.emplace_back(group.parameters.size());
+                m_device_states.emplace_back();
                 m_groups.push_back(std::move(group));
             }
 
@@ -8991,16 +9656,35 @@ namespace nn
                 if (m_clip > 0.0)
                 {
                     double squared = 0.0;
-                    for (auto &g : m_groups)
-                        for (auto &p : g.parameters)
-                            if (p.grad().defined())
-                                squared += backend::cpu::dot(p.grad().data(), p.grad().data(), p.numel());
-                    const double norm = std::sqrt(squared);
-                    if (norm > m_clip)
-                        for (auto &g : m_groups)
-                            for (auto &p : g.parameters)
-                                if (p.grad().defined())
-                                    scale(p.grad(), float(m_clip / norm));
+                    std::vector<Tensor> device_grads;
+                    Device device = Device::cpu();
+                    bool have_device = false;
+                    for (const auto &group : m_groups)
+                        for (const auto &p : group.parameters)
+                        {
+                            const Tensor g = p.grad();
+                            if (!g.defined())
+                                continue;
+                            if (have_device && p.device() != device)
+                                throw std::invalid_argument("Optimizer clipping requires one device");
+                            device = p.device();
+                            have_device = true;
+                            if (device.is_cpu())
+                                squared += backend::cpu::dot(g.data(), g.data(), p.numel());
+                            else
+                                device_grads.push_back(g);
+                        }
+                    if (!device_grads.empty())
+                        backend::kernels(device).clip_total_norm(device_grads, m_clip);
+                    else
+                    {
+                        const double norm = std::sqrt(squared);
+                        if (norm > m_clip)
+                            for (const auto &group : m_groups)
+                                for (const auto &p : group.parameters)
+                                    if (p.grad().defined())
+                                        scale(p.grad(), float(m_clip / norm));
+                    }
                 }
                 const double factor = m_schedule ? m_schedule(m_step) : 1.0;
                 for (std::size_t gi = 0; gi < m_groups.size(); ++gi)
@@ -9014,7 +9698,11 @@ namespace nn
                             continue;
                         if (!p.is_contiguous())
                             throw std::invalid_argument("Optimizer parameters must be contiguous tensors");
-                        update(group.settings, m_states[gi][i], p.data(), g.data(), p.numel(), group.learning_rate * factor);
+                        const auto lr = group.learning_rate * factor;
+                        if (p.device().is_cpu())
+                            update(group.settings, m_states[gi][i], p.data(), g.data(), p.numel(), lr);
+                        else
+                            update_device(group.settings, m_device_states[gi], i, p, g.contiguous(), lr);
                     }
                 }
                 ++m_step;
@@ -9037,8 +9725,42 @@ namespace nn
                     g.data()[i] *= s;
             }
 
+            struct DeviceState
+            {
+                Tensor m, v, extra;
+                Device device{};
+                std::uint64_t step = 0;
+            };
+
+            static void update_device(const Settings &s, std::vector<DeviceState> &states, std::size_t i,
+                                      const Tensor &p, const Tensor &g, double lr)
+            {
+                if (states.size() <= i)
+                    states.resize(i + 1);
+                auto &state = states[i];
+                if (state.device != p.device())
+                {
+                    state = DeviceState{};
+                    state.device = p.device();
+                }
+                const auto ensure = [&p](Tensor &t) {
+                    if (!t.defined() || t.shape() != p.shape())
+                        t = Tensor::zeros_like(p);
+                };
+                if ((s.kind == Kind::sgd && s.momentum != 0.0) || (s.kind == Kind::rmsprop && s.momentum != 0.0) ||
+                    s.kind == Kind::adadelta || s.kind == Kind::adam || s.kind == Kind::adamw || s.kind == Kind::lion)
+                    ensure(state.m);
+                if (s.kind != Kind::sgd && s.kind != Kind::lion)
+                    ensure(state.v);
+                if (s.amsgrad && (s.kind == Kind::adam || s.kind == Kind::adamw))
+                    ensure(state.extra);
+                backend::kernels(p.device()).optimizer_update(s, state.step + 1, p, g, state.m, state.v, state.extra, lr);
+                ++state.step;
+            }
+
             std::vector<Group> m_groups;
             std::vector<std::vector<State>> m_states;
+            std::vector<std::vector<DeviceState>> m_device_states;
             Schedule m_schedule;
             double m_clip = 0.0;
             std::size_t m_step = 0;
@@ -9079,7 +9801,7 @@ namespace nn
             w.integer(static_cast<std::uint32_t>(p.value.dim()));
             for (auto s : p.value.shape())
                 w.integer(static_cast<std::uint64_t>(s));
-            const Tensor c = p.value.contiguous();
+            const Tensor c = p.value.device().is_cpu() ? p.value.contiguous() : p.value.to(Device::cpu());
             for (std::size_t i = 0; i < c.numel(); ++i)
             {
                 std::uint32_t bits;
@@ -9122,12 +9844,14 @@ namespace nn
             }
             if (it->value.shape() != shape)
                 throw std::runtime_error("Shape mismatch for " + name);
-            Tensor dst = it->value;
+            Tensor dst = it->value.device().is_cpu() ? it->value : Tensor::empty(shape);
             for (std::size_t i = 0, n = dst.numel(); i < n; ++i)
             {
                 const auto bits = r.integer<std::uint32_t>();
                 std::memcpy(dst.data() + i, &bits, 4);
             }
+            if (!it->value.device().is_cpu())
+                it->value.copy_from(dst);
             ++matched;
         }
         if (strict && matched != state.size())
@@ -9437,6 +10161,14 @@ namespace nn
                 bool fused_activation = false;
                 std::size_t level = 0;           // steps with equal level do not depend on each other
             };
+
+            const std::vector<Step> &steps() const { return m_steps; }
+            const std::vector<std::size_t> &slot_widths() const { return m_slot_width; }
+            const std::vector<std::size_t> &input_slots() const { return m_external_inputs; }
+            const std::vector<std::size_t> &output_slots() const { return m_external_outputs; }
+            const std::vector<std::size_t> &input_widths() const { return m_input_width; }
+            const std::vector<std::size_t> &output_widths() const { return m_output_width; }
+            const std::vector<std::size_t> &state_widths() const { return m_state_width; }
 
             // Runs `batch` rows. inputs: one pointer per graph input, then per state (each
             // batch x width, row-major). outputs: one pointer per graph output, then per state
@@ -10226,6 +10958,9 @@ namespace nn
         template <typename Genome>
         using Fitness = std::function<double(const Genome &)>;
 
+        template <typename Genome>
+        using BatchFitness = std::function<void(const std::vector<Genome> &, std::vector<double> &)>;
+
         template <typename Genome = NeuralNetwork>
         class Population
         {
@@ -10255,6 +10990,16 @@ namespace nn
                     body(0, m_individuals.size());
                 else
                     runtime::parallel_for(m_individuals.size(), 1, body);
+                m_best = std::size_t(std::max_element(m_fitness.begin(), m_fitness.end()) - m_fitness.begin());
+            }
+
+            void evaluate_all(const BatchFitness<Genome> &fitness)
+            {
+                std::vector<double> values(m_individuals.size(), -std::numeric_limits<double>::infinity());
+                fitness(m_individuals, values);
+                if (values.size() != m_individuals.size())
+                    throw std::invalid_argument("Population::evaluate_all: expected one fitness per individual");
+                m_fitness = std::move(values);
                 m_best = std::size_t(std::max_element(m_fitness.begin(), m_fitness.end()) - m_fitness.begin());
             }
 
@@ -10308,6 +11053,20 @@ namespace nn
                 for (std::size_t g = 0; g < generations; ++g)
                 {
                     evaluate(fitness);
+                    if (on_generation)
+                        on_generation(m_generation, m_fitness[m_best]);
+                    if (g + 1 < generations)
+                        next_generation();
+                }
+                return best();
+            }
+
+            const Genome &evolve_all(const BatchFitness<Genome> &fitness, std::size_t generations,
+                                     const std::function<void(std::size_t, double)> &on_generation = {})
+            {
+                for (std::size_t g = 0; g < generations; ++g)
+                {
+                    evaluate_all(fitness);
                     if (on_generation)
                         on_generation(m_generation, m_fitness[m_best]);
                     if (g + 1 < generations)
