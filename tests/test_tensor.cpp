@@ -295,6 +295,24 @@ namespace
             CHECK_NEAR(in.grad().data()[i], gin[i], 1e-6);
     }
 
+    void test_devices_on_cpu()
+    {
+        Tensor t = Tensor::zeros({2, 3});
+        CHECK(t.device() == nn::Device::cpu());
+        CHECK(t.to(nn::Device::cpu()).shares_storage(t));
+        CHECK(nn::Device::cuda(1).str() == "cuda:1");
+        CHECK(t.device_ptr() == t.data());
+        try
+        {
+            Tensor::empty({2}, nn::Device::cuda());
+            CHECK(false);
+        }
+        catch (const std::invalid_argument &e)
+        {
+            CHECK(std::string(e.what()).find("nn_cuda.hpp") != std::string::npos);
+        }
+    }
+
     void test_buffer_reuse()
     {
         // After warm-up, repeated operations of the same sizes reuse pooled buffers.
@@ -325,6 +343,7 @@ int main()
         {"attention and rotary embedding gradients", test_attention_gradients},
         {"loss gradients", test_loss_gradients},
         {"autograd engine: accumulation, no-grad, custom ops, checkpointing", test_autograd_engine},
+        {"CPU device and unregistered backend", test_devices_on_cpu},
         {"tensor buffer reuse", test_buffer_reuse},
     });
 }
