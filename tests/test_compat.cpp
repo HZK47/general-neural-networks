@@ -1,5 +1,5 @@
-// Loads the NNMODEL version-1 files written by the original library (tests/data, made by
-// make_golden.cpp) and checks that this library reproduces their outputs, gradients and bytes.
+// Loads the NNMODEL version-1 files written by the original library (tests/data, generated once
+// with its header, since removed) and checks that this library reproduces their outputs, gradients and bytes.
 #include "../nn.hpp"
 #include "test_util.hpp"
 

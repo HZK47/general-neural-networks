@@ -202,7 +202,7 @@ Gaussian and uniform mutation, uniform and arithmetic crossover, tournament and 
 
 ## Performance
 
-Measured on an AMD Ryzen 9 9950X (16 cores, 32 threads, AVX-512) under Windows 11 with GCC 15.2 (MSYS2 UCRT64), `-std=c++17 -O2 -static`. Each figure is the median of 5 runs. The raw output is in `tests/data/`, and `tests/run_tests.sh --bench` reproduces it.
+Measured on an AMD Ryzen 9 9950X (16 cores, 32 threads, AVX-512) under Windows 11 with GCC 15.2 (MSYS2 UCRT64), `-std=c++17 -O2 -static`. Each figure is the median of 5 runs. The raw output is in `tests/data/`, and `tests/run_tests.sh --bench` reproduces it. The "Original" column was recorded with the original library's header (`tests/data/bench_baseline.txt`) before that header was removed from the repository, so it can no longer be re-run.
 
 ### Level-1 engine against the original library (`tests/bench_legacy.cpp`)
 
@@ -247,7 +247,7 @@ tests/run_tests.sh --bench    # also run the benchmarks
 | Program | What it checks |
 |---|---|
 | `test_legacy` | The original library's 16 tests, unchanged except for the include path |
-| `test_compat` | 13 `NNMODEL` v1 files written by the original library (kept in `tests/reference/`): outputs, gradients, and byte-identical re-saving |
+| `test_compat` | 13 `NNMODEL` v1 files written by the original library (kept in `tests/data/`): outputs, gradients, and byte-identical re-saving |
 | `test_kernels` | dot, axpy, GEMV, GEMM (odd shapes, transposes, accumulation), int8 dot and exp against references on every instruction set; thread-pool coverage, nesting, exceptions and concurrent callers |
 | `test_tensor` | Views and ownership; finite-difference gradient checks of every operation, every activation (inputs and parameters), every normalization, conv/pool, attention, RoPE and every loss; autograd accumulation, no-grad mode, custom operations, checkpointing and buffer reuse |
 | `test_network` | Finite-difference gradients of every new activation, attribute, aggregation and normalization inside networks; fast and general paths agreeing; batched against per-sample results; concurrent inference; optimizers, regularization, constraints; reproducible dropout; initializers |
@@ -289,5 +289,5 @@ All 51 test cases pass with GCC 15.2 (`-Wall -Wextra -Wpedantic -Wshadow`) and M
 nn.hpp        the library
 main.cpp      runnable examples of the public API
 README.md     this file
-tests/        tests, benchmarks, golden model files and the frozen original header
+tests/        tests, benchmarks and golden model files
 ```

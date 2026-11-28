@@ -35,7 +35,4 @@ nn_program(demo ../main.cpp)
 add_test(NAME demo COMMAND demo)
 
 nn_program(bench_current bench_legacy.cpp)
-nn_program(bench_baseline bench_legacy.cpp)
-target_compile_definitions(bench_baseline PRIVATE NN_BASELINE)
 nn_program(bench_models bench_models.cpp)
-nn_program(make_golden make_golden.cpp)

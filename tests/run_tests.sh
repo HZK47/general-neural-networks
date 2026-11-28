@@ -47,10 +47,8 @@ for t in test_legacy test_compat test_kernels test_tensor test_network test_mode
 done
 
 if [[ "${1:-}" == "--bench" ]]; then
-    "$CXX" -std=c++17 -O2 -DNN_BASELINE bench_legacy.cpp -o build/bench_baseline -pthread ${FLAGS[@]:6}
     "$CXX" -std=c++17 -O2 bench_legacy.cpp -o build/bench_current -pthread ${FLAGS[@]:6}
     "$CXX" -std=c++17 -O2 bench_models.cpp -o build/bench_models -pthread ${FLAGS[@]:6}
-    build/bench_baseline | tee data/bench_baseline.txt
     build/bench_current | tee data/bench_current.txt
     build/bench_models | tee data/bench_models.txt
 fi

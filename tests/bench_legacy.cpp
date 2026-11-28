@@ -1,11 +1,6 @@
-// Level-1 engine benchmarks. Build twice to compare the frozen baseline with the current library:
-//   g++ -std=c++17 -O2 -static -DNN_BASELINE bench_legacy.cpp -o bench_baseline.exe
+// Level-1 engine benchmarks:
 //   g++ -std=c++17 -O2 -static bench_legacy.cpp -o bench_current.exe
-#ifdef NN_BASELINE
-#include "reference/network_v1.hpp"
-#else
 #include "../nn.hpp"
-#endif
 #include "bench_util.hpp"
 
 #include <vector>
@@ -39,14 +34,12 @@ namespace
             auto y = net.forward(x);
             bench::keep(y);
         }), 2 * macs, "GFLOP/s");
-#ifdef NN_VERSION_MAJOR
         nn::Workspace ws;
         std::vector<float> y(widths.back());
         bench::report(std::string(name) + " forward(span, workspace)", bench::measure(iterations, [&] {
             net.forward(x, y, ws);
             bench::keep(y);
         }), 2 * macs, "GFLOP/s");
-#endif
     }
 
     void bench_population()
@@ -65,7 +58,6 @@ namespace
                     total += net.forward(x)[0];
             bench::keep(total);
         }));
-#ifdef NN_VERSION_MAJOR
         nn::Workspace ws;
         std::vector<float> y(9);
         bench::report("population 4096x64 forward(span, workspace)", bench::measure(3, [&] {
@@ -78,7 +70,6 @@ namespace
                 }
             bench::keep(total);
         }));
-#endif
     }
 
     void bench_train()
@@ -97,11 +88,7 @@ namespace
 
 int main()
 {
-#ifdef NN_BASELINE
-    std::printf("== baseline (tests/reference/network_v1.hpp)\n");
-#else
     std::printf("== current nn.hpp\n");
-#endif
     bench_forward("game {9,16,16,9}", {9, 16, 16, 9}, 200000);
     bench_forward("medium {256,512,512,10}", {256, 512, 512, 10}, 2000);
     bench_forward("wide {1024,2048,1024}", {1024, 2048, 1024}, 100);
