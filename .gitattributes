@@ -1,0 +1,11 @@
+/nn_cuda.hpp text eol=lf
+/nn_cuda_kernels.hpp text eol=lf
+/main_cuda.cpp text eol=lf
+/cuda/** text eol=lf
+/tools/cuda_* text eol=lf
+/tests/cuda_test_util.hpp text eol=lf
+/tests/test_cuda_*.cpp text eol=lf
+/tests/bench_cuda.cpp text eol=lf
+/tests/compare_bench.sh text eol=lf
+/tests/data/bench_cuda.txt text eol=lf
+/tests/data/bench_models_before_cuda.txt text eol=lf
