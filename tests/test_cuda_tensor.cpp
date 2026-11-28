@@ -194,6 +194,16 @@ namespace
 
     void active_dropout()
     {
+        const auto &stream = gpu::Stream::current();
+        gpu::Buffer result(4, stream);
+        const auto kernel = gpu::detail::module("nn_ops", stream).kernel("nn_philox_kat");
+        gpu::launch(kernel, {1}, {1}, 0, stream, result.data());
+        std::array<std::uint32_t, 4> bits{};
+        gpu::detail::copy_to_host(bits.data(), gpu::detail::device_address(result.data()), sizeof(bits), stream);
+        // Random123 tests/kat_vectors, Philox4x32-10 with a zero key and counter.
+        const std::array<std::uint32_t, 4> expected{0x6627e8d5u, 0xe169c58du, 0xbc57ac4cu, 0x9b00dbd8u};
+        CHECK(bits == expected);
+
         auto x = Tensor::ones({1000000}, gpu::device()).requires_grad(true);
         std::mt19937 first(19), second(19);
         auto a = op::dropout(x, 0.3f, true, first), b = op::dropout(x, 0.3f, true, second);
@@ -218,6 +228,12 @@ namespace
         graph.backward();
         graph.backward();
         CHECK(cpu.grad().to_vector() == std::vector<float>(6, 4.0f));
+
+        auto leaf = Tensor::ones({}, device).requires_grad(true);
+        auto invalid = nn::autograd::record(leaf.detach(), "bad_backward", {leaf}, [](const Tensor &) {
+            return std::vector<Tensor>{Tensor::scalar(1.0f)};
+        });
+        CHECK_THROWS(std::invalid_argument, invalid.backward());
     }
 
     void optimizer_steps()

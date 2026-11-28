@@ -6257,9 +6257,10 @@ namespace nn
         }
         float *data() const
         {
-            if (!device().is_cpu())
-                throw std::logic_error("Tensor::data() on a " + device().str() + " tensor; use to(nn::Device::cpu()) or device_ptr()");
-            return device_ptr();
+            const auto &t = impl();
+            if (!t.storage->device.is_cpu())
+                throw std::logic_error("Tensor::data() on a " + t.storage->device.str() + " tensor; use to(nn::Device::cpu()) or device_ptr()");
+            return t.offset ? t.storage->data + t.offset : t.storage->data;
         }
         // True when both tensors use the same storage.
         bool shares_storage(const Tensor &other) const { return defined() && other.defined() && m->storage == other.m->storage; }
@@ -6723,6 +6724,9 @@ namespace nn
                         continue;
                     if (input_grads[i].shape() != inputs[i].shape())
                         throw std::logic_error(std::string("Gradient shape mismatch in backward of ") + t.node()->name);
+                    if (input_grads[i].device() != inputs[i].device())
+                        throw std::invalid_argument(std::string("Gradient device mismatch in backward of ") + t.node()->name +
+                                                    ": got " + input_grads[i].device().str() + " for " + inputs[i].device().str());
                     const detail::TensorImpl *target = &inputs[i].impl();
                     auto existing = grads.find(target);
                     if (existing == grads.end())
@@ -8573,7 +8577,10 @@ namespace nn
                                     std::size_t ignore_index = std::numeric_limits<std::size_t>::max())
         {
             const Tensor z = logits.contiguous();
-            const std::size_t n = logits.size(-1), rows = logits.numel() / n;
+            const std::size_t n = logits.size(-1);
+            if (!n)
+                throw std::invalid_argument("cross_entropy: expected at least one class");
+            const std::size_t rows = logits.numel() / n;
             if (targets.size() != rows)
                 throw std::invalid_argument("cross_entropy: one target per row required");
             if (!logits.device().is_cpu())
@@ -8624,7 +8631,10 @@ namespace nn
         // Negative log-likelihood of log-probabilities with integer targets (mean over rows).
         inline Tensor nll_loss(const Tensor &log_probs, const std::vector<std::size_t> &targets)
         {
-            const std::size_t n = log_probs.size(-1), rows = log_probs.numel() / n;
+            const std::size_t n = log_probs.size(-1);
+            if (!n)
+                throw std::invalid_argument("nll_loss: expected at least one class");
+            const std::size_t rows = log_probs.numel() / n;
             if (targets.size() != rows)
                 throw std::invalid_argument("nll_loss: one target per row required");
             for (auto target : targets)
